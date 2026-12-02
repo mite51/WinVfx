@@ -3,6 +3,7 @@ build/
 out/
 bin/
 obj/
+diag_*/
 
 # Visual Studio / CMake user & cache artifacts
 .vs/

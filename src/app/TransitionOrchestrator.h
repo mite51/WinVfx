@@ -54,7 +54,8 @@ public:
     void OnWindowTracked(HWND hwnd);
     void OnWindowForeground(HWND hwnd);
     void OnWindowOpen(HWND hwnd, const RECT& rect, const std::wstring& title, const std::wstring& procName);
-    void OnWindowClose(HWND hwnd, const RECT& lastRect, const std::wstring& title, const std::wstring& procName);
+    void OnWindowClose(HWND hwnd, const RECT& lastRect, const std::wstring& title, const std::wstring& procName,
+                       bool syncFlush = false);
     void OnWindowMinimize(HWND hwnd, const RECT& lastRect, const std::wstring& title, const std::wstring& procName,
                           bool syncFlush = false);
     void OnWindowRestore(HWND hwnd, const RECT& targetRect, const std::wstring& title, const std::wstring& procName);
@@ -63,6 +64,7 @@ public:
     void OnPreMaximizeIntent(HWND hwnd);
     void OnWindowCreatedPreMask(HWND hwnd);
     void OnHookWindowShown(HWND hwnd, bool isRestore);
+    void SetHookDllActive(bool active) { hookDllActive_ = active; }
 
     // Expire any pre-masked created windows that never ended up showing
     void CheckPreMaskExpiry();
@@ -92,6 +94,16 @@ private:
         bool hookCloaked = false;
     };
 
+    struct PendingRestore {
+        HWND hwnd = nullptr;
+        RECT targetRect{};
+        std::wstring title;
+        std::wstring procName;
+        std::chrono::steady_clock::time_point createdAt{};
+        std::chrono::steady_clock::time_point lastRetryAt{};
+        float startProgress = 1.0f;
+    };
+
     struct PreMaskCreatedEntry {
         HWND hwnd = nullptr;
         std::chrono::steady_clock::time_point createdAt{};
@@ -100,6 +112,7 @@ private:
     bool ShouldSkipVfx() const;
     bool FindAndCancelExisting(HWND hwnd, float* outCurrentProgress);
     void ProcessPendingOpens();
+    void ProcessPendingRestores();
     void RenderFrame(bool useVsync);
 
     AppConfig& config_;
@@ -112,9 +125,11 @@ private:
     std::vector<PreMaskCreatedEntry> preMaskedCreated_;
     std::vector<PreMaskCreatedEntry> pendingRestoreCloaks_;
     std::vector<PendingOpen> pendingOpens_;
+    std::vector<PendingRestore> pendingRestores_;
     std::vector<ActiveTransition> active_;
     std::chrono::steady_clock::time_point lastFrameTime_{};
     bool hasPrevFrameTime_ = false;
+    bool hookDllActive_ = false;
 };
 
 } // namespace winvfx

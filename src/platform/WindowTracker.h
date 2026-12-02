@@ -20,6 +20,7 @@ struct WindowEventCallbacks {
     std::function<void(HWND, const RECT&, const std::wstring&, const std::wstring&)> onRestore;
     std::function<void(HWND, const RECT&, const RECT&, bool, const std::wstring&, const std::wstring&)> onMaximizeToggle;
     std::function<void(HWND)> onPreMaximizeIntent;
+    std::function<void(HWND, const RECT&, const std::wstring&, const std::wstring&)> onPreCloseIntent;
     std::function<void(HWND)> onWindowCreatedPreMask;
 };
 
@@ -70,6 +71,7 @@ private:
     HWND lastCaptionClickHwnd_ = nullptr;
     POINT lastCaptionClickPt_{};
     DWORD lastCaptionClickTick_ = 0;
+    HWND lastUwpCloseDownHwnd_ = nullptr;
     std::unordered_map<HWND, TrackedInfo> tracked_;
     std::unordered_set<HWND> seenEver_;
     std::chrono::steady_clock::time_point startupTime_{};

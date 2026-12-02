@@ -95,8 +95,10 @@ bool OverlayManager::CreateOverlayForMonitor(HMONITOR mon, const RECT& bounds) {
         nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!ov->hwnd) return false;
 
-    // Never allow WGC to recursively capture our own overlay!
-    SetWindowDisplayAffinity(ov->hwnd, WDA_EXCLUDEFROMCAPTURE);
+    // Never allow WGC to recursively capture our own overlay (unless disabled for visual diagnostics)
+    if (excludeFromCapture_) {
+        SetWindowDisplayAffinity(ov->hwnd, WDA_EXCLUDEFROMCAPTURE);
+    }
 
     DXGI_SWAP_CHAIN_DESC1 scDesc{};
     scDesc.Width = w;
@@ -170,6 +172,19 @@ void OverlayManager::EnsureTopmost(MonitorOverlay& ov) {
 void OverlayManager::CommitAll() {
     if (dcompDevice_) {
         dcompDevice_->Commit();
+    }
+}
+
+void OverlayManager::FlushGpuAndWaitCommit() {
+    if (d3d_.Context()) {
+        d3d_.Context()->Flush();
+    }
+    if (dcompDevice_) {
+        dcompDevice_->Commit();
+        winrt::com_ptr<IDCompositionDevice3> dev3;
+        if (SUCCEEDED(dcompDevice_->QueryInterface(IID_PPV_ARGS(dev3.put()))) && dev3) {
+            dev3->WaitForCommitCompletion();
+        }
     }
 }
 

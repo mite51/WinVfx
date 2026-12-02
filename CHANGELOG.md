@@ -4,6 +4,36 @@ All notable changes to **WinVfx** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.3] - 2026-12-02
+
+### Added
+- **Automated VSync Filmstrip & Blink Regression Tool (`vfx_diag.exe`)**:
+  - Uses `Windows.Graphics.Capture` (`CreateForMonitor` at `0 ms` interval) to record every DWM compositor VSync frame into VRAM around live Notepad, Steam, borderless `SDL_app`, and UWP Calculator transitions across both monitors.
+  - Correlates `WinVfx.exe --diag-log` QPC timestamps (`--allow-capture-overlay`), generates labeled 4×4 PNG contact sheets via WIC, and automatically flags pre-`[PLAY]` blinks, empty-frame flashes, black-rect flashes, and post-play disappearance holes.
+- **Opt-In Diagnostic CLI Flags (`WinVfx.exe`)**:
+  - Added `--diag-log <path>` (QPC-timestamped unbuffered log output), `--allow-capture-overlay` (skips `WDA_EXCLUDEFROMCAPTURE` during visual regression testing), and clean `WM_CLOSE` teardown on `WinVfxTrayClass`.
+
+### Fixed
+- **Zero-Blink Cold 1st-Attempt Restore & Open (Steam All-Black Flash + Win11 Empty Frame)**:
+  - Eliminated live `UnmaskWindow()` + WGC capture on cache-miss Restore (e.g., already-minimized Steam or Notepad on 1st Restore after launch); replaced with non-blocking cloaked `ProcessPendingRestores()` (`PrintWindow(PW_RENDERFULLCONTENT)` up to `260 ms` while cloaked, or single clean uncloak if GPU-suspended — never uncloak-then-remask).
+  - Raised cloaked Open `PrintWindow` budget from `180 ms` to `380 ms` and replaced the live-uncloak WGC fallback with a single clean uncloak so slow cold-start windows never flash before Voxel Teleport.
+  - Skipped redundant cross-process `WS_EX_LAYERED` `CREATE-PREMASK` on 64-bit apps when `WinVfxHook64.dll` is active (keeping it for 32-bit WOW64 apps) and added exact cross-process `GetPropW(hwnd, L"WinVfx_CloakedByHook")` checks in `OnWindowOpen` and `OnWindowRestore` to eliminate `PostMessage` ordering races.
+- **Borderless Custom-Chrome Apps (`SDL_app`, Steam, Electron, Discord, Spotify)**:
+  - Broadened `IsEligibleTopLevelWindow()` in `WinVfxHook64.dll` and `EVENT_OBJECT_CREATE` in `WindowTracker` to include borderless app windows carrying `WS_MINIMIZEBOX | WS_MAXIMIZEBOX`, `WS_EX_APPWINDOW`, or `SDL_app` while preserving all WhatsApp / `msedgewebview2.exe` / `Chrome_WidgetWin_0` / shell exclusions.
+- **Hook Architecture, Stale `.shared` Recovery, & LPAC ACL**:
+  - Added companion `WH_CBT` (`HCBT_MINMAX` only) + `WM_QUERYOPEN` + `!IsIconic && curRect <= -10000` guard in `WM_WINDOWPOSCHANGING` so Minimize never false-triggers Restore and already-minimized windows cloak synchronously before frame 0.
+  - Fixed `WinVfxHook_Install()` short-circuiting on stale `g_shared.callWndHook` handles left in `.shared` RAM after `Stop-Process` / crash when other desktop processes kept `WinVfxHook64.dll` mapped.
+  - Granted `ALL RESTRICTED APPLICATION PACKAGES` (`*S-1-15-2-2:(RX)`) alongside `*S-1-15-2-1:(RX)` on `WinVfxHook64.dll` for LPAC AppContainer compatibility.
+- **Zero-Disappearance-Hole Close (Win32 + UWP Calculator)**:
+  - Added synchronous Pre-Close / Pre-Hide handshake (`kind = 4` on `WM_SHOWWINDOW(FALSE)`, `SWP_HIDEWINDOW`, and `WM_DESTROY`) with `OverlayManager::FlushGpuAndWaitCommit()` (`ID3D11DeviceContext::Flush` + `IDCompositionDevice3::WaitForCommitCompletion`) + `DwmFlush()` before letting DWM remove the real window.
+  - Added `WH_GETMESSAGE` interception of posted `WM_CLOSE`/`SC_CLOSE` and `WH_MOUSE_LL` paired caption `X` click handling specifically for UWP `ApplicationFrameWindow` (fixing Calculator's pre-`SW_HIDE` cloaking on both taskbar close and titlebar `X` close).
+- **Voxel Teleport Backface Mirroring & Top/Left Frame Duplication**:
+  - Switched `EffectRenderer::DrawVoxelTeleport` from `rsNoCull_` to `rsBackCull_` and tightened `dsEnabled_` depth comparison to `D3D11_COMPARISON_LESS`, preventing the horizontally-mirrored cube back face from overdrawing flat (`z = 0`) voxel cells on Open and Close.
+
+### Tests
+- Expanded `winvfx_tests.exe` to **30/30** passing checks (added stale `.shared` host HWND recovery test).
+- Verified **0 blink frames** via `vfx_diag.exe` across Notepad (Open/Min/Restore on Monitor 0 & Monitor 1), real Steam (cold 1st Restore), borderless `SDL_app` (Open/Restore), and UWP Calculator (Open/Min/Restore/Close).
+
 ## [0.1.2] - 2026-12-02
 
 ### Fixed

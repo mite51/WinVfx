@@ -84,8 +84,8 @@ void TransitionOrchestrator::OnHookWindowShown(HWND hwnd, bool isRestore) {
     }
     std::wstring proc = WindowFilter::GetWindowProcessName(hwnd);
     std::wstring cls = WindowFilter::GetWindowClassName(hwnd);
-    std::printf("[HOOK-CLOAK] hwnd=0x%p (%ls / %ls) sync-cloaked before %s frame 0!\n",
-                hwnd, proc.c_str(), cls.c_str(), isRestore ? "Restore" : "Open");
+    std::printf("[t=%.1fms] [HOOK-CLOAK] hwnd=0x%p (%ls / %ls) sync-cloaked before %s frame 0!\n",
+                QpcNowMs(), hwnd, proc.c_str(), cls.c_str(), isRestore ? "Restore" : "Open");
 }
 
 void TransitionOrchestrator::OnWindowCreatedPreMask(HWND hwnd) {
@@ -93,6 +93,26 @@ void TransitionOrchestrator::OnWindowCreatedPreMask(HWND hwnd) {
     if (masker_.IsHookCloaked(hwnd)) return;
     if (ShouldSkipVfx() || !config_.animateOpen) return;
     if (!hwnd || !IsWindow(hwnd)) return;
+
+    // When WinVfxHook64.dll is active, let the in-process DWMWA_CLOAK hook handle 64-bit apps
+    // without mutating WS_EX_LAYERED on creation (avoids WinUI 3 / Mica / Notepad frame races
+    // and avoids SWP_FRAMECHANGED on unmask). Keep CREATE-PREMASK for 32-bit WOW64 apps!
+    if (hookDllActive_) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid != 0) {
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (hProc) {
+                BOOL isWow64 = FALSE;
+                bool known64Bit = (IsWow64Process(hProc, &isWow64) && !isWow64);
+                CloseHandle(hProc);
+                if (known64Bit) {
+                    masker_.SuppressNativeTransitions(hwnd);
+                    return;
+                }
+            }
+        }
+    }
 
     for (const auto& e : preMaskedCreated_) {
         if (e.hwnd == hwnd) return;
@@ -110,8 +130,8 @@ void TransitionOrchestrator::OnWindowCreatedPreMask(HWND hwnd) {
     bool ok = masker_.MaskWindow(hwnd, 0);
     if (ok) {
         preMaskedCreated_.push_back(PreMaskCreatedEntry{ hwnd, std::chrono::steady_clock::now() });
-        std::printf("[CREATE-PREMASK] hwnd=0x%p (%ls / %ls) vis=%d cloaked=%lu rect=%ldx%ld\n",
-                    hwnd, proc.c_str(), cls.c_str(), visAtCreate ? 1 : 0, cloakedAtCreate,
+        std::printf("[t=%.1fms] [CREATE-PREMASK] hwnd=0x%p (%ls / %ls) vis=%d cloaked=%lu rect=%ldx%ld\n",
+                    QpcNowMs(), hwnd, proc.c_str(), cls.c_str(), visAtCreate ? 1 : 0, cloakedAtCreate,
                     r.right - r.left, r.bottom - r.top);
     }
 }
@@ -137,16 +157,22 @@ void TransitionOrchestrator::CheckPreMaskExpiry() {
         }
     }
 
-    // Tight 150ms orphan-cloak guard for Restore hooks that never triggered EVENT_SYSTEM_MINIMIZEEND
+    // 350ms orphan-cloak guard for Restore hooks that never triggered EVENT_SYSTEM_MINIMIZEEND
+    // (gives cold/cross-monitor DPI restores plenty of time while guaranteeing zero stuck cloaks!)
     for (auto it = pendingRestoreCloaks_.begin(); it != pendingRestoreCloaks_.end(); ) {
         auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->createdAt).count();
-        bool animating = false;
+        bool owned = false;
         for (const auto& a : active_) {
-            if (a.hwnd == it->hwnd) { animating = true; break; }
+            if (a.hwnd == it->hwnd) { owned = true; break; }
         }
-        if (animating) {
+        if (!owned) {
+            for (const auto& pr : pendingRestores_) {
+                if (pr.hwnd == it->hwnd) { owned = true; break; }
+            }
+        }
+        if (owned) {
             it = pendingRestoreCloaks_.erase(it);
-        } else if (!IsWindow(it->hwnd) || ageMs > 150) {
+        } else if (!IsWindow(it->hwnd) || ageMs > 350) {
             if (IsWindow(it->hwnd)) {
                 masker_.UnmaskWindow(it->hwnd);
             }
@@ -160,6 +186,13 @@ void TransitionOrchestrator::CheckPreMaskExpiry() {
 void TransitionOrchestrator::OnWindowOpen(HWND hwnd, const RECT& rect,
                                           const std::wstring& title, const std::wstring& procName) {
     (void)rect;
+
+    // Cross-process exact check: if WinVfxHook64.dll already cloaked this window before
+    // our posted wmHookShow(hwnd, 1) was dequeued (e.g. HSHELL_WINDOWCREATED arrived first),
+    // register it immediately so we stay on the zero-blink cloaked path!
+    if (!masker_.IsHookCloaked(hwnd) && GetPropW(hwnd, L"WinVfx_CloakedByHook") != nullptr) {
+        masker_.RegisterHookCloaked(hwnd);
+    }
 
     bool isHookCloaked = masker_.IsHookCloaked(hwnd);
     bool wasPreMasked = masker_.IsMasked(hwnd);
@@ -210,8 +243,8 @@ void TransitionOrchestrator::OnWindowOpen(HWND hwnd, const RECT& rect,
     po.preMasked = wasPreMasked;
     po.hookCloaked = isHookCloaked;
     pendingOpens_.push_back(std::move(po));
-    std::printf("[PENDING-OPEN] hwnd=0x%p (%ls) hookCloaked=%d preMasked=%d dtCreate=%lldms\n",
-                hwnd, procName.c_str(), isHookCloaked ? 1 : 0, wasPreMasked ? 1 : 0, msSinceCreate);
+    std::printf("[t=%.1fms] [PENDING-OPEN] hwnd=0x%p (%ls) hookCloaked=%d preMasked=%d dtCreate=%lldms\n",
+                QpcNowMs(), hwnd, procName.c_str(), isHookCloaked ? 1 : 0, wasPreMasked ? 1 : 0, msSinceCreate);
 
     // Immediately check if a frame is already available
     ProcessPendingOpens();
@@ -278,14 +311,17 @@ void TransitionOrchestrator::ProcessPendingOpens() {
                 }
             }
             if (!snap.IsValid()) {
-                // Safety fallback: if an exotic DirectX app won't render into PrintWindow while LWA_ALPHA=0,
-                // cleanly unmask after 180ms and fall back to our 0ms WGC path!
-                if (ageMs >= 180) {
-                    std::printf("[INFO] Open hwnd=0x%p (%ls): PrintWindow empty at %lldms -> fallback to WGC\n",
-                                hwnd, it->procName.c_str(), ageMs);
-                    it->preMasked = false;
+                // Allow up to 380ms for cold WinUI 3 / Electron / CEF windows to paint their first
+                // non-black frame while cloaked. If an exotic GPU surface still won't render into
+                // PrintWindow at 380ms, uncloak cleanly ONCE (NEVER uncloak-then-remask!) and start
+                // WGC so all future transitions for this window are instant and zero-blink.
+                if (ageMs >= 380) {
+                    std::printf("[t=%.1fms] [SKIP] Open hwnd=0x%p (%ls): PrintWindow empty at %lldms -> clean uncloak (no flash)\n",
+                                QpcNowMs(), hwnd, it->procName.c_str(), ageMs);
                     masker_.UnmaskWindow(hwnd);
-                    frameCache_.EnsureSession(hwnd, true, true);
+                    frameCache_.EnsureSession(hwnd, true);
+                    it = pendingOpens_.erase(it);
+                    continue;
                 }
                 ++it;
                 continue;
@@ -345,10 +381,11 @@ void TransitionOrchestrator::ProcessPendingOpens() {
         }
 
         const char* tag = it->hookCloaked ? "-CLOAKED" : (it->preMasked ? "-ZERO-BLINK" : "");
-        std::printf("[PLAY%s] Open hwnd=0x%p (%ls) total=%lldms (uncloak=%lldms cap=%lldms) tex=%ux%u opaque=%.0f%%\n",
-                    tag,
+        std::printf("[t=%.1fms] [PLAY%s] Open hwnd=0x%p (%ls) total=%lldms (uncloak=%lldms cap=%lldms) tex=%ux%u opaque=%.0f%% rect=(%ld,%ld,%ld,%ld)\n",
+                    QpcNowMs(), tag,
                     hwnd, procName.c_str(), ageMs, it->uncloakedAtMs, it->firstFrameAtMs,
-                    tr.primaryTex.width, tr.primaryTex.height, opaqueRatio * 100.0f);
+                    tr.primaryTex.width, tr.primaryTex.height, opaqueRatio * 100.0f,
+                    actualRect.left, actualRect.top, actualRect.right, actualRect.bottom);
         active_.push_back(std::move(tr));
         hasPrevFrameTime_ = false;
         it = pendingOpens_.erase(it);
@@ -358,20 +395,25 @@ void TransitionOrchestrator::ProcessPendingOpens() {
 }
 
 void TransitionOrchestrator::OnWindowClose(HWND hwnd, const RECT& lastRect,
-                                           const std::wstring& title, const std::wstring& procName) {
-    // Deduplicate rapid duplicate Close/Hide bursts (e.g. Steam hiding to tray)
+                                           const std::wstring& title, const std::wstring& procName,
+                                           bool syncFlush) {
+    // Deduplicate when synchronous Pre-Close hook already started Voxel Teleport frame 0 before
+    // EVENT_OBJECT_HIDE / EVENT_OBJECT_DESTROY arrived!
     for (const auto& tr : active_) {
         if (tr.hwnd == hwnd && tr.type == TransitionType::Close && tr.elapsedSec < 0.35f) {
+            if (!syncFlush && !IsWindow(hwnd)) {
+                frameCache_.EvictWindow(hwnd);
+                masker_.ForgetWindow(hwnd);
+            }
             return;
         }
     }
 
     CachedSnapshot snap = frameCache_.GetSnapshot(hwnd);
-    bool hiddenAlive = IsWindow(hwnd) && !IsWindowVisible(hwnd);
+    bool hiddenAlive = syncFlush || (IsWindow(hwnd) && !IsWindowVisible(hwnd));
     if (hiddenAlive) {
-        // Hide-to-tray app (like Steam/Discord): keep GPU snapshot cached for fast re-open.
-        // Do NOT leave hidden windows persistently masked with LWA_ALPHA=0 (WinVfxHook64.dll
-        // cloaks synchronously on WM_SHOWWINDOW(TRUE) when it re-opens!).
+        // Pre-close sync or hide-to-tray app (like Steam/Discord): keep GPU snapshot cached for
+        // fast re-open; EVENT_OBJECT_DESTROY will evict if the HWND is actually destroyed!
         frameCache_.PauseSessionKeepSnapshot(hwnd);
     } else {
         frameCache_.EvictWindow(hwnd);
@@ -401,10 +443,18 @@ void TransitionOrchestrator::OnWindowClose(HWND hwnd, const RECT& lastRect,
     tr.direction = 1.0f;
     tr.masksRealWindow = false; // Real window is already closing
 
-    std::printf("[PLAY] Close hwnd=0x%p (%ls) tex=%ux%u\n", hwnd, procName.c_str(), tr.primaryTex.width, tr.primaryTex.height);
+    std::printf("[t=%.1fms] [PLAY%s] Close hwnd=0x%p (%ls) tex=%ux%u\n",
+                QpcNowMs(), syncFlush ? "-SYNC" : "", hwnd, procName.c_str(),
+                tr.primaryTex.width, tr.primaryTex.height);
     active_.push_back(std::move(tr));
     hasPrevFrameTime_ = false;
-    RenderFrame(false); // Commit frame 0 immediately so there is no 1-frame disappearance blink!
+    RenderFrame(false); // Commit exact 1:1 frame 0 immediately
+    if (syncFlush) {
+        // Flush D3D11 + DirectComposition + DWM VSync BEFORE returning to the closing window
+        // so DWM never removes the real window 1 frame before Voxel Teleport frame 0 lands!
+        overlays_.FlushGpuAndWaitCommit();
+        DwmFlush();
+    }
 }
 
 void TransitionOrchestrator::OnWindowMinimize(HWND hwnd, const RECT& lastRect,
@@ -449,15 +499,16 @@ void TransitionOrchestrator::OnWindowMinimize(HWND hwnd, const RECT& lastRect,
     tr.direction = 1.0f;
     tr.masksRealWindow = false;
 
-    std::printf("[PLAY%s] Minimize hwnd=0x%p (%ls) tex=%ux%u\n",
-                syncFlush ? "-SYNC" : "", hwnd, procName.c_str(),
+    std::printf("[t=%.1fms] [PLAY%s] Minimize hwnd=0x%p (%ls) tex=%ux%u\n",
+                QpcNowMs(), syncFlush ? "-SYNC" : "", hwnd, procName.c_str(),
                 tr.primaryTex.width, tr.primaryTex.height);
     active_.push_back(std::move(tr));
     hasPrevFrameTime_ = false;
     RenderFrame(false); // Commit frame 0 immediately
     if (syncFlush) {
-        // Wait for DWM to finish compositing our 1:1 overlay frame 0 BEFORE returning to the target
-        // window so DWM cannot hide the real window 1 frame before the overlay finishes GPU presentation!
+        // Flush D3D11 commands + wait for DirectComposition commit + DWM VSync BEFORE returning to
+        // the target window so DWM cannot hide the real window 1 frame before overlay frame 0 lands!
+        overlays_.FlushGpuAndWaitCommit();
         DwmFlush();
     }
 }
@@ -468,6 +519,16 @@ void TransitionOrchestrator::OnWindowRestore(HWND hwnd, const RECT& targetRect,
         std::remove_if(pendingRestoreCloaks_.begin(), pendingRestoreCloaks_.end(),
                        [hwnd](const PreMaskCreatedEntry& e) { return e.hwnd == hwnd; }),
         pendingRestoreCloaks_.end());
+    pendingRestores_.erase(
+        std::remove_if(pendingRestores_.begin(), pendingRestores_.end(),
+                       [hwnd](const PendingRestore& e) { return e.hwnd == hwnd; }),
+        pendingRestores_.end());
+
+    // Check BOTH our registered cloak state AND live WinVfx_CloakedByHook prop FIRST (before any
+    // snapshot check!) in case EVENT_SYSTEM_MINIMIZEEND arrived before wmHookShow(hwnd, 2)!
+    if (!masker_.IsHookCloaked(hwnd) && GetPropW(hwnd, L"WinVfx_CloakedByHook") != nullptr) {
+        masker_.RegisterHookCloaked(hwnd);
+    }
 
     float prevP = 1.0f;
     bool hadPrev = FindAndCancelExisting(hwnd, &prevP);
@@ -477,31 +538,38 @@ void TransitionOrchestrator::OnWindowRestore(HWND hwnd, const RECT& targetRect,
         return;
     }
 
+    bool hookCloaked = masker_.IsHookCloaked(hwnd);
     CachedSnapshot snap = frameCache_.GetSnapshot(hwnd);
     if (!snap.IsValid()) {
-        // Not cached yet: ensure unmasked briefly to capture a crisp frame
-        masker_.UnmaskWindow(hwnd);
-        snap = frameCache_.CaptureFreshSnapshot(hwnd, 0, 50ms);
-    }
-    if (!snap.IsValid()) {
-        std::printf("[SKIP] Restore hwnd=0x%p (%ls): no snapshot\n", hwnd, procName.c_str());
-        masker_.UnmaskWindow(hwnd);
+        if (hookCloaked) {
+            // ZERO-BLINK CACHE-MISS RESTORE: Window was already minimized before WinVfx started
+            // (so no pre-minimize WGC snapshot exists), but WinVfxHook64.dll ALREADY cloaked it!
+            // NEVER call UnmaskWindow() here (which flashes empty Notepad frames or all-black Steam
+            // rects!). Keep it cloaked and poll PrintWindow(PW_RENDERFULLCONTENT) non-blockingly!
+            auto now = std::chrono::steady_clock::now();
+            PendingRestore pr{};
+            pr.hwnd = hwnd;
+            pr.targetRect = targetRect;
+            pr.title = title;
+            pr.procName = procName;
+            pr.createdAt = now;
+            pr.lastRetryAt = now - 20ms;
+            pr.startProgress = hadPrev ? prevP : 1.0f;
+            pendingRestores_.push_back(std::move(pr));
+            std::printf("[t=%.1fms] [PENDING-RESTORE] hwnd=0x%p (%ls): cloaked cache-miss -> PrintWindow capture\n",
+                        QpcNowMs(), hwnd, procName.c_str());
+            ProcessPendingRestores();
+            return;
+        }
+        // Unhooked + no cached snapshot: let it appear cleanly once (never mask-and-flash) and warm WGC!
+        std::printf("[t=%.1fms] [SKIP] Restore hwnd=0x%p (%ls): unhooked cache-miss -> warming WGC\n",
+                    QpcNowMs(), hwnd, procName.c_str());
         frameCache_.EnsureSession(hwnd, true);
         return;
     }
 
-    // Check both our registered cloak state AND live DWMWA_CLOAKED bit (in case EVENT_SYSTEM_MINIMIZEEND
-    // arrived before the posted wmHookShow(hwnd, 2) message was dispatched!)
-    DWORD cloakedVal = 0;
-    if (!masker_.IsHookCloaked(hwnd) &&
-        SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloakedVal, sizeof(cloakedVal))) &&
-        (cloakedVal & DWM_CLOAKED_APP) != 0) {
-        masker_.RegisterHookCloaked(hwnd);
-    }
-
     // If WinVfxHook64.dll already cloaked this window synchronously on Restore, keep it cloaked
     // without touching WS_EX_LAYERED; otherwise fall back to transient LWA_ALPHA=0 masking!
-    bool hookCloaked = masker_.IsHookCloaked(hwnd);
     if (!hookCloaked && !masker_.MaskWindow(hwnd, 0)) {
         std::printf("[SKIP] Restore hwnd=0x%p (%ls): mask failed\n", hwnd, procName.c_str());
         frameCache_.EnsureSession(hwnd, true);
@@ -523,12 +591,78 @@ void TransitionOrchestrator::OnWindowRestore(HWND hwnd, const RECT& targetRect,
     tr.direction = -1.0f;
     tr.masksRealWindow = true;
 
-    std::printf("[PLAY%s] Restore hwnd=0x%p (%ls) tex=%ux%u\n",
-                hookCloaked ? "-CLOAKED" : "", hwnd, procName.c_str(),
-                tr.primaryTex.width, tr.primaryTex.height);
+    std::printf("[t=%.1fms] [PLAY%s] Restore hwnd=0x%p (%ls) tex=%ux%u freshCap=0 rect=(%ld,%ld,%ld,%ld)\n",
+                QpcNowMs(), hookCloaked ? "-CLOAKED" : "", hwnd, procName.c_str(),
+                tr.primaryTex.width, tr.primaryTex.height,
+                targetRect.left, targetRect.top, targetRect.right, targetRect.bottom);
     active_.push_back(std::move(tr));
     hasPrevFrameTime_ = false;
     RenderFrame(false);
+}
+
+void TransitionOrchestrator::ProcessPendingRestores() {
+    if (pendingRestores_.empty()) return;
+    auto now = std::chrono::steady_clock::now();
+
+    for (auto it = pendingRestores_.begin(); it != pendingRestores_.end(); ) {
+        HWND hwnd = it->hwnd;
+        auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->createdAt).count();
+
+        if (!IsWindow(hwnd) || IsIconic(hwnd)) {
+            if (IsWindow(hwnd)) masker_.UnmaskWindow(hwnd);
+            it = pendingRestores_.erase(it);
+            continue;
+        }
+
+        CachedSnapshot snap{};
+        float opaqueRatio = 0.0f;
+        if ((now - it->lastRetryAt) >= 12ms) {
+            it->lastRetryAt = now;
+            snap = frameCache_.CaptureMaskedSnapshot(hwnd, &opaqueRatio);
+        }
+
+        if (!snap.IsValid()) {
+            // If GPU-composited CEF/Steam stays black/empty in PrintWindow while cloaked, cleanly
+            // uncloak ONCE at 260ms (zero double-flash, zero black-box Genie!) and warm WGC!
+            if (ageMs >= 260) {
+                std::printf("[t=%.1fms] [SKIP] Restore hwnd=0x%p (%ls): cloaked PrintWindow empty at %lldms -> clean uncloak\n",
+                            QpcNowMs(), hwnd, it->procName.c_str(), ageMs);
+                masker_.UnmaskWindow(hwnd);
+                frameCache_.EnsureSession(hwnd, true);
+                it = pendingRestores_.erase(it);
+                continue;
+            }
+            ++it;
+            continue;
+        }
+
+        RECT actualRect = it->targetRect;
+        GetDwmBounds(hwnd, actualRect);
+
+        ActiveTransition tr{};
+        tr.hwnd = hwnd;
+        tr.type = TransitionType::Restore;
+        tr.effect = config_.EffectFor(TransitionType::Restore);
+        tr.startRect = RectF::FromRECT(actualRect);
+        tr.endRect = tr.startRect;
+        tr.anchorRect = taskbar_.FindAnchorForWindow(actualRect, it->title, it->procName, TransitionType::Restore);
+        tr.primaryTex = std::move(snap);
+        tr.startProgress = it->startProgress;
+        tr.endProgress = 0.0f;
+        tr.currentProgress = tr.startProgress;
+        tr.durationSec = config_.durationSec * std::max(0.25f, tr.startProgress);
+        tr.direction = -1.0f;
+        tr.masksRealWindow = true;
+
+        std::printf("[t=%.1fms] [PLAY-CLOAKED] Restore hwnd=0x%p (%ls) tex=%ux%u freshCap=1 wait=%lldms opaque=%.0f%% rect=(%ld,%ld,%ld,%ld)\n",
+                    QpcNowMs(), hwnd, it->procName.c_str(),
+                    tr.primaryTex.width, tr.primaryTex.height, ageMs, opaqueRatio * 100.0f,
+                    actualRect.left, actualRect.top, actualRect.right, actualRect.bottom);
+        active_.push_back(std::move(tr));
+        hasPrevFrameTime_ = false;
+        it = pendingRestores_.erase(it);
+        RenderFrame(false);
+    }
 }
 
 void TransitionOrchestrator::OnPreMaximizeIntent(HWND hwnd) {
@@ -639,7 +773,7 @@ void TransitionOrchestrator::OnWindowMaximizeToggle(HWND hwnd, const RECT& befor
 }
 
 bool TransitionOrchestrator::NeedsTick() const {
-    if (!active_.empty() || !pendingOpens_.empty() || !pendingRestoreCloaks_.empty()) return true;
+    if (!active_.empty() || !pendingOpens_.empty() || !pendingRestores_.empty() || !pendingRestoreCloaks_.empty()) return true;
     for (const auto& ov : overlays_.Overlays()) {
         if (ov->dirty) return true;
     }
@@ -648,17 +782,18 @@ bool TransitionOrchestrator::NeedsTick() const {
 
 void TransitionOrchestrator::StepAndRender() {
     ProcessPendingOpens();
+    ProcessPendingRestores();
 
     if (active_.empty()) {
-        // If only pendingOpens_ are waiting, sleep briefly (~8ms) without burning CPU
+        // If only pendingOpens_/pendingRestores_ are waiting, sleep briefly without burning CPU
         bool anyDirty = false;
         for (const auto& ov : overlays_.Overlays()) {
             if (ov->dirty) { anyDirty = true; break; }
         }
         if (anyDirty) {
             RenderFrame(true);
-        } else if (!pendingOpens_.empty()) {
-            // Fast 1ms poll while waiting for a newly opened window's first painted frame
+        } else if (!pendingOpens_.empty() || !pendingRestores_.empty()) {
+            // Fast 1ms poll while waiting for a window's first painted frame while cloaked
             Sleep(1);
         } else if (!pendingRestoreCloaks_.empty()) {
             Sleep(4);
@@ -825,6 +960,7 @@ void TransitionOrchestrator::CancelAllAndRestore() {
     preMaskedCreated_.clear();
     pendingRestoreCloaks_.clear();
     pendingOpens_.clear();
+    pendingRestores_.clear();
     active_.clear();
     hasPrevFrameTime_ = false;
     overlays_.ClearAllDirty();

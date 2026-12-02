@@ -173,33 +173,74 @@ LRESULT CALLBACK WindowTracker::LowLevelMouseProc(int nCode, WPARAM wp, LPARAM l
 }
 
 void WindowTracker::HandleMouseClick(WPARAM wp, POINT pt) {
-    if (!cb_.onPreMaximizeIntent) return;
+    if (!cb_.onPreMaximizeIntent && !cb_.onPreCloseIntent) return;
 
     HWND hit = WindowFromPoint(pt);
-    if (!hit) return;
+    if (!hit) {
+        if (wp == WM_LBUTTONUP) lastUwpCloseDownHwnd_ = nullptr;
+        return;
+    }
     HWND root = GetAncestor(hit, GA_ROOT);
-    if (!root || IsIconic(root)) return;
+    if (!root || IsIconic(root)) {
+        if (wp == WM_LBUTTONUP) lastUwpCloseDownHwnd_ = nullptr;
+        return;
+    }
 
     auto it = tracked_.find(root);
-    if (it == tracked_.end()) return;
-
-    // Only windows with WS_MAXIMIZEBOX (or already zoomed) can maximize/unmaximize
-    LONG_PTR style = GetWindowLongPtrW(root, GWL_STYLE);
-    if (!(style & WS_MAXIMIZEBOX) && !IsZoomed(root)) return;
+    if (it == tracked_.end()) {
+        if (wp == WM_LBUTTONUP) lastUwpCloseDownHwnd_ = nullptr;
+        return;
+    }
 
     RECT r{};
-    if (!GetDwmBounds(root, r)) return;
+    if (!GetDwmBounds(root, r)) {
+        if (wp == WM_LBUTTONUP) lastUwpCloseDownHwnd_ = nullptr;
+        return;
+    }
 
     UINT dpi = GetDpiForWindow(root);
     float s = dpi > 0 ? std::clamp(static_cast<float>(dpi) / 96.0f, 1.0f, 3.0f) : 1.0f;
 
     int topBand = r.top + static_cast<int>(44.0f * s);
-    if (pt.y < r.top || pt.y > topBand) return;
+    if (pt.y < r.top || pt.y > topBand) {
+        if (wp == WM_LBUTTONUP) lastUwpCloseDownHwnd_ = nullptr;
+        return;
+    }
+
+    // UWP ApplicationFrameWindow caption 'X' Close button: ApplicationFrameTitleBarWindow handles
+    // the X click directly and cloaks the window BEFORE posting WM_CLOSE. Commit Voxel Teleport
+    // frame 0 right on WM_LBUTTONUP (verified paired with WM_LBUTTONDOWN on the same X button)
+    // BEFORE the click reaches ApplicationFrameHost.exe!
+    if (cb_.onPreCloseIntent) {
+        int closeLeft = r.right - static_cast<int>(46.0f * s);
+        int closeBottom = r.top + static_cast<int>(40.0f * s);
+        bool inCloseBtn = (pt.x >= closeLeft && pt.x <= r.right && pt.y <= closeBottom);
+        if (wp == WM_LBUTTONDOWN) {
+            if (inCloseBtn && WindowFilter::GetWindowClassName(root) == L"ApplicationFrameWindow") {
+                lastUwpCloseDownHwnd_ = root;
+            } else {
+                lastUwpCloseDownHwnd_ = nullptr;
+            }
+        } else if (wp == WM_LBUTTONUP) {
+            bool matched = (lastUwpCloseDownHwnd_ == root && inCloseBtn);
+            lastUwpCloseDownHwnd_ = nullptr;
+            if (matched) {
+                cb_.onPreCloseIntent(root, r, it->second.title, it->second.procName);
+                return;
+            }
+        }
+    }
+
+    if (!cb_.onPreMaximizeIntent) return;
+
+    // Only windows with WS_MAXIMIZEBOX (or already zoomed) can maximize/unmaximize
+    LONG_PTR style = GetWindowLongPtrW(root, GWL_STYLE);
+    if (!(style & WS_MAXIMIZEBOX) && !IsZoomed(root)) return;
 
     if (wp == WM_LBUTTONUP) {
         // Standard Windows 11 Maximize / Restore caption button zone (between Minimize and Close)
         int maxLeft = r.right - static_cast<int>(98.0f * s);
-        int maxRight = r.right - static_cast<int>(44.0f * s);
+        int maxRight = r.right - static_cast<int>(46.0f * s);
         if (pt.x >= maxLeft && pt.x <= maxRight) {
             cb_.onPreMaximizeIntent(root);
         }
@@ -254,10 +295,13 @@ void WindowTracker::HandleEvent(DWORD event, HWND hwnd) {
         if (!proc.empty() && WindowFilter::IsExcludedProcessName(proc)) break;
 
         bool isAppLike = ((style & (WS_CAPTION | WS_SYSMENU)) == (WS_CAPTION | WS_SYSMENU)) ||
+                         ((style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0) ||
+                         ((exStyle & WS_EX_APPWINDOW) != 0) ||
                          cls == L"ApplicationFrameWindow" ||
                          cls == L"Chrome_WidgetWin_1" ||
                          cls == L"MozillaWindowClass" ||
-                         cls == L"CASCADIA_HOSTING_WINDOW_CLASS";
+                         cls == L"CASCADIA_HOSTING_WINDOW_CLASS" ||
+                         cls == L"SDL_app";
         if (isAppLike) {
             cb_.onWindowCreatedPreMask(hwnd);
         }

@@ -39,10 +39,12 @@ public:
     bool Init();
     bool RebuildMonitors();
     void Shutdown();
+    void SetExcludeFromCapture(bool exclude) { excludeFromCapture_ = exclude; }
 
     std::vector<std::unique_ptr<MonitorOverlay>>& Overlays() { return overlays_; }
     void EnsureTopmost(MonitorOverlay& ov);
     void CommitAll();
+    void FlushGpuAndWaitCommit();
 
     // Clear all dirty overlays to full transparency immediately
     void ClearAllDirty();
@@ -54,6 +56,7 @@ private:
     winrt::com_ptr<IDCompositionDevice> dcompDevice_;
     std::vector<std::unique_ptr<MonitorOverlay>> overlays_;
     bool classRegistered_ = false;
+    bool excludeFromCapture_ = true;
 };
 
 } // namespace winvfx

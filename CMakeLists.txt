@@ -67,10 +67,11 @@ target_compile_options(WinVfxHook64 PRIVATE ${WINVFX_COMMON_OPTS})
 target_link_libraries(WinVfxHook64 PRIVATE user32 kernel32)
 target_link_options(WinVfxHook64 PRIVATE /SECTION:.shared,RWS)
 
-# Grant ALL APPLICATION PACKAGES (S-1-15-2-1) Read+Execute so WH_CALLWNDPROC can load into
-# MSIX / AppContainer Windows 11 apps (WhatsApp, Snipping Tool, Store Notepad, etc.)
+# Grant ALL APPLICATION PACKAGES (S-1-15-2-1) and ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2)
+# Read+Execute so WH_CALLWNDPROC/WH_CBT can load into MSIX / AppContainer / LPAC Windows 11 apps
 add_custom_command(TARGET WinVfxHook64 POST_BUILD
     COMMAND icacls "$<TARGET_FILE:WinVfxHook64>" /grant "*S-1-15-2-1:(RX)" /Q
+    COMMAND icacls "$<TARGET_FILE:WinVfxHook64>" /grant "*S-1-15-2-2:(RX)" /Q
 )
 
 # Main Windows Desktop UX Application (System Tray)
@@ -102,6 +103,15 @@ add_custom_command(TARGET vfx_spike POST_BUILD
         "${CMAKE_SOURCE_DIR}/shaders"
         "$<TARGET_FILE_DIR:vfx_spike>/shaders"
 )
+
+# Automated VSync Filmstrip & Blink Diagnostic Tool
+add_executable(vfx_diag
+    src/diag/main.cpp
+    app.manifest
+)
+target_compile_definitions(vfx_diag PRIVATE ${WINVFX_COMMON_DEFS})
+target_compile_options(vfx_diag PRIVATE ${WINVFX_COMMON_OPTS})
+target_link_libraries(vfx_diag PRIVATE d3d11 dxgi dwmapi windowscodecs windowsapp ole32 user32 gdi32)
 
 # Automated Unit & HLSL Shader Compilation Tests
 add_executable(winvfx_tests

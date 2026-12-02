@@ -98,6 +98,19 @@ inline bool GetDwmBounds(HWND hwnd, RECT& outRect) {
     return GetWindowRect(hwnd, &outRect) != 0 && outRect.right > outRect.left && outRect.bottom > outRect.top;
 }
 
+inline double QpcNowMs() {
+    static LARGE_INTEGER s_freq = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f;
+    }();
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return s_freq.QuadPart > 0
+        ? (static_cast<double>(now.QuadPart) * 1000.0 / static_cast<double>(s_freq.QuadPart))
+        : 0.0;
+}
+
 inline const char* TransitionTypeName(TransitionType t) {
     switch (t) {
     case TransitionType::Open: return "Open";

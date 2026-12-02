@@ -1,7 +1,7 @@
 # WinVfx — Technical Architecture & Engineering Brief
 
-**Version:** `v0.1.2` (commit `56bf8af`, Windows 11 Build `26300`, MSVC 2022 C++20, Windows SDK `10.0.26100.0`)  
-**Purpose:** Technical handoff document for code review, architecture auditing, and diagnosing remaining edge-case timing blinks before expanding the VFX shader library.
+**Version:** `v0.1.3` (Windows 11 Build `26300`, MSVC 2022 C++20, Windows SDK `10.0.26100.0`)  
+**Purpose:** Technical architecture reference, empirical Windows 11 findings, solved pitfalls, and VSync diagnostic workflow for **WinVfx** before expanding the VFX shader library.
 
 ---
 
@@ -21,10 +21,14 @@
 ```text
 ┌───────────────────────────────────────────────────────────────────────────┐
 │ Target Desktop Processes (64-bit Win32 / WinUI 3 / UWP / Electron / MSIX) │
-│   └─ WinVfxHook64.dll (WH_CALLWNDPROC, .shared section, RX ACL for MSIX)  │
+│   └─ WinVfxHook64.dll (WH_CALLWNDPROC + WH_CBT + WH_GETMESSAGE, .shared)  │
 │        • WM_SHOWWINDOW / SWP_SHOWWINDOW  ──► sync DWMWA_CLOAK=TRUE (Open) │
-│        • SC_RESTORE / iconic exit        ──► sync DWMWA_CLOAK=TRUE (Rest) │
-│        • SC_MINIMIZE / iconic (-32000)   ──► sync SendMessageTimeout(3)   │
+│        • HCBT_MINMAX / WM_QUERYOPEN /    ──► sync DWMWA_CLOAK=TRUE (Rest) │
+│          iconic exit (!IsIconic+rect)                                     │
+│        • HCBT_MINMAX / SC_MINIMIZE /     ──► sync SendMessageTimeout(3)   │
+│          iconic (-32000)                                                  │
+│        • SW_HIDE / SWP_HIDEWINDOW /      ──► sync SendMessageTimeout(4)   │
+│          UWP posted WM_CLOSE                                              │
 │        • WinVfx_SetCloak(0)              ──► uncloak iff kPropCloaked set │
 └───────────────────────────────┬───────────────────────────────────────────┘
                                 │ PostMessage / SendMessageTimeout (UIPI allowed)
@@ -36,7 +40,7 @@
 │                               global hotkey Ctrl+Alt+Shift+R, UIPI filter │
 │  src/platform/WindowTracker : SetWinEventHook (CREATE/SHOW/HIDE/DESTROY/  │
 │                               MINIMIZESTART/END/LOCATIONCHANGE/UNCLOAKED/ │
-│                               FOREGROUND) + WH_MOUSE_LL (pre-max click)   │
+│                               FOREGROUND) + WH_MOUSE_LL (pre-max & UWP X) │
 │  src/platform/WindowFilter  : App eligibility, excluded classes/processes │
 │                               (msedgewebview2, Chrome_WidgetWin_0, etc.), │
 │                               exclusive/borderless fullscreen detector    │
@@ -62,12 +66,12 @@
 
 ### Key Files
 - **Build & Manifest**: [CMakeLists.txt](CMakeLists.txt), [app.manifest](app.manifest)
-- **Hook DLL**: [src/hook/CbtHook.h](src/hook/CbtHook.h), [src/hook/CbtHook.cpp](src/hook/CbtHook.cpp) *(filename retained from initial `WH_CBT` attempt; now implements `WH_CALLWNDPROC` + `DWMWA_CLOAK`)*
+- **Hook DLL**: [src/hook/CbtHook.h](src/hook/CbtHook.h), [src/hook/CbtHook.cpp](src/hook/CbtHook.cpp) *(implements `WH_CALLWNDPROC` + `WH_CBT` (`HCBT_MINMAX`) + `WH_GETMESSAGE` (posted UWP `WM_CLOSE`) + in-process `DWMWA_CLOAK`)*
 - **Core App**: [src/app/main.cpp](src/app/main.cpp), [src/app/TransitionOrchestrator.h](src/app/TransitionOrchestrator.h), [src/app/TransitionOrchestrator.cpp](src/app/TransitionOrchestrator.cpp), [src/app/TrayApp.h](src/app/TrayApp.h), [src/app/TrayApp.cpp](src/app/TrayApp.cpp)
 - **Platform**: [src/platform/WindowTracker.cpp](src/platform/WindowTracker.cpp), [src/platform/WindowMasker.cpp](src/platform/WindowMasker.cpp), [src/platform/WindowFilter.cpp](src/platform/WindowFilter.cpp), [src/platform/TaskbarLocator.cpp](src/platform/TaskbarLocator.cpp)
 - **Capture & Render**: [src/capture/D3DContext.cpp](src/capture/D3DContext.cpp), [src/capture/FrameCache.cpp](src/capture/FrameCache.cpp), [src/render/OverlayManager.cpp](src/render/OverlayManager.cpp), [src/render/EffectRenderer.cpp](src/render/EffectRenderer.cpp)
 - **Shaders**: [shaders/genie.hlsl](shaders/genie.hlsl), [shaders/voxel_teleport.hlsl](shaders/voxel_teleport.hlsl), [shaders/elastic_morph.hlsl](shaders/elastic_morph.hlsl)
-- **Diagnostics & Tests**: [src/spike/main.cpp](src/spike/main.cpp), [tests/winvfx_tests.cpp](tests/winvfx_tests.cpp)
+- **Diagnostics & Tests**: [src/diag/main.cpp](src/diag/main.cpp) (`vfx_diag.exe`), [src/spike/main.cpp](src/spike/main.cpp), [tests/winvfx_tests.cpp](tests/winvfx_tests.cpp)
 
 ---
 
@@ -91,30 +95,32 @@ Verified via `vfx_spike.exe` on a dual `2560×1440` desktop:
 ## 4. Transition Synchronization Protocols
 
 ### Open (New Window / Hide-to-Tray Re-Open)
-1. `WinVfxHook64.dll` intercepts `WM_SHOWWINDOW(TRUE, lParam==0)` or `WM_WINDOWPOSCHANGING(SWP_SHOWWINDOW)` in-process, sets `DWMWA_TRANSITIONS_FORCEDISABLED = TRUE`, applies `DWMWA_CLOAK = TRUE`, sets `WinVfx_CloakedByHook` + `WinVfx_OpenedOnce` properties, and posts `wmHookShow(hwnd, 1)`.
-2. `TransitionOrchestrator::ProcessPendingOpens()` ignores our own `DWM_CLOAKED_APP (1)` bit while still waiting for Windows' `DWM_CLOAKED_SHELL (2)` bit (e.g., UWP Calculator startup cloak) to clear.
-3. Captures texture invisibly via cached WGC snapshot (for hide-to-tray re-opens like Steam, `0 ms`) or `FrameCache::CaptureMaskedSnapshot()` (`PrintWindow(PW_RENDERFULLCONTENT)`, cropped to `DWMWA_EXTENDED_FRAME_BOUNDS`). Fallback to `0 ms` WGC after `180 ms` if an exotic DirectX/Vulkan app returns blank `PrintWindow`.
-4. Plays **Voxel Teleport** (`1.0 → 0.0`). On completion, sends `WinVfx_SetCloak(0)` to uncloak in-process and holds the flat 1:1 overlay for **2 VSync frames** (`handoffHoldFrames = 2`) before clearing.
+1. `WinVfxHook64.dll` intercepts `WM_SHOWWINDOW(TRUE, lParam==0)` or `WM_WINDOWPOSCHANGING(SWP_SHOWWINDOW)` in-process (for standard, UWP, and borderless custom-chrome apps including `SDL_app`), sets `DWMWA_TRANSITIONS_FORCEDISABLED = TRUE`, applies `DWMWA_CLOAK = TRUE`, sets `WinVfx_CloakedByHook` + `WinVfx_OpenedOnce` properties, and posts `wmHookShow(hwnd, 1)`. On 64-bit apps with the hook DLL active, cross-process `CREATE-PREMASK` (`WS_EX_LAYERED`) is skipped so `DWMWA_CLOAK` operates without mutating extended styles (retained for 32-bit WOW64 fallback).
+2. `OnWindowOpen()` also checks `GetPropW(hwnd, L"WinVfx_CloakedByHook") != nullptr` directly cross-process so `HSHELL_WINDOWCREATED` racing ahead of `wmHookShow` never drops off the cloaked path. `ProcessPendingOpens()` ignores our own `DWM_CLOAKED_APP (1)` bit while waiting for Windows' `DWM_CLOAKED_SHELL (2)` bit (e.g., UWP Calculator startup cloak) to clear.
+3. Captures texture invisibly via cached WGC snapshot (for hide-to-tray re-opens like Steam, `0 ms`) or `FrameCache::CaptureMaskedSnapshot()` (`PrintWindow(PW_RENDERFULLCONTENT)`, cropped to `DWMWA_EXTENDED_FRAME_BOUNDS`) with up to `380 ms` budget for cold launches. If still blank at `380 ms`, uncloaks cleanly *once* and warms WGC (never uncloak-then-remask).
+4. Plays **Voxel Teleport** (`1.0 → 0.0`, backface-culled with `rsBackCull_` + `D3D11_COMPARISON_LESS`). On completion, sends `WinVfx_SetCloak(0)` to uncloak in-process and holds the flat 1:1 overlay for **2 VSync frames** (`handoffHoldFrames = 2`) before clearing.
 
 ### Minimize
-1. `WinVfxHook64.dll` intercepts `WM_SYSCOMMAND(SC_MINIMIZE)` or `WM_WINDOWPOSCHANGING(x <= -10000 && y <= -10000)` (deduplicated via harmless `WinVfx_WasMinimized` property; window is **never** masked/cloaked while sitting minimized).
-2. Sends synchronous `SendMessageTimeoutW(hostHwnd, wmHookShow, hwnd, 3, SMTO_ABORTIFHUNG, 45ms)`.
-3. `WinVfx.exe` uses **strictly in-memory** cached metadata (`WindowTracker::GetCachedWindowInfo`, `FrameCache::GetSnapshot`, `TaskbarLocator` — zero Win32 messages back to target thread to prevent deadlock), renders Genie frame 0 (`progress = 0.0`) with `RenderFrame(false)`, and calls **`DwmFlush()`** so DWM composites the overlay before returning to the target app.
+1. `WinVfxHook64.dll` intercepts `HCBT_MINMAX` (`SW_MINIMIZE` / `SW_SHOWMINIMIZED` / `SW_FORCEMINIMIZE`), `WM_SYSCOMMAND(SC_MINIMIZE)`, or `WM_WINDOWPOSCHANGING(x <= -10000 && y <= -10000)` (deduplicated via harmless `WinVfx_WasMinimized` property; window is **never** masked/cloaked while sitting minimized).
+2. Sends synchronous `SendMessageTimeoutW(hostHwnd, wmHookShow, hwnd, 3, SMTO_ABORTIFHUNG, 65ms)`.
+3. `WinVfx.exe` uses **strictly in-memory** cached metadata (`WindowTracker::GetCachedWindowInfo`, `FrameCache::GetSnapshot`, `TaskbarLocator` — zero Win32 messages back to target thread to prevent deadlock), renders Genie frame 0 (`progress = 0.0`) with `RenderFrame(false)`, calls **`OverlayManager::FlushGpuAndWaitCommit()`** (`ID3D11DeviceContext::Flush` + `IDCompositionDevice3::WaitForCommitCompletion`) and **`DwmFlush()`** so DWM composites the overlay before returning to the target app.
 4. Target app proceeds to minimize off-screen behind the already-presented overlay; subsequent `EVENT_SYSTEM_MINIMIZESTART` is deduplicated.
 
 ### Restore (Un-Minimize)
-1. `WinVfxHook64.dll` intercepts `SC_RESTORE` or `WM_WINDOWPOSCHANGING` moving out of iconic coords (`x > -10000 && y > -10000`) when `WinVfx_WasMinimized` is set, synchronously applies `DWMWA_CLOAK = TRUE`, and posts `wmHookShow(hwnd, 2)`.
-2. `OnWindowRestore` checks both `masker_.IsHookCloaked(hwnd)` and live `DWM_CLOAKED_APP` (handling message-order races between `EVENT_SYSTEM_MINIMIZEEND` and `wmHookShow`). Plays **Genie** (`1.0 → 0.0`) using cached pre-minimize GPU texture, then uncloaks + 2-frame VSync overlap hold.
-3. Orphan-cloak safety timer (`pendingRestoreCloaks_`): if `EVENT_SYSTEM_MINIMIZEEND` does not consume a Restore cloak within `150 ms`, it immediately uncloaks.
+1. `WinVfxHook64.dll` intercepts `HCBT_MINMAX` (`SW_RESTORE` / `SW_SHOWNORMAL` / `SW_SHOWMAXIMIZED`), `WM_QUERYOPEN`, `SC_RESTORE`, or `WM_WINDOWPOSCHANGING` (`!IsIconic(hwnd)` leaving iconic coords `curRect <= -10000` or `WinVfx_WasMinimized` set), synchronously applies `DWMWA_CLOAK = TRUE`, and posts `wmHookShow(hwnd, 2)`.
+2. `OnWindowRestore` checks `GetPropW(hwnd, L"WinVfx_CloakedByHook") != nullptr` *before* snapshot lookup. If a cached WGC snapshot exists (`freshCap = 0`), plays **Genie** (`1.0 → 0.0`) immediately.
+3. On a cold cache-miss 1st Restore (e.g., Steam or Notepad already minimized when `WinVfx` launched), **never** calls `UnmaskWindow()` into WGC; instead queues a non-blocking cloaked `PendingRestore` (`ProcessPendingRestores()` polling `PrintWindow(PW_RENDERFULLCONTENT)` up to `260 ms` while cloaked — animating the crisp painted frame with zero black/empty flash, or cleanly uncloaking *once* if GPU-suspended).
+4. Orphan-cloak safety timer (`pendingRestoreCloaks_`): if neither `active_` nor `pendingRestores_` consumes a Restore cloak within `350 ms`, it immediately uncloaks.
 
 ### Maximize / Unmaximize
-1. Lightweight `WH_MOUSE_LL` (ignores `WM_MOUSEMOVE`; only inspects `WM_LBUTTONUP` in DPI-scaled caption Maximize button bounds `[right-98s .. right-44s, top .. top+44s]` and titlebar double-click `WM_LBUTTONDOWN`) calls `OnPreMaximizeIntent(hwnd)` *before* the click reaches the target app.
+1. Lightweight `WH_MOUSE_LL` (ignores `WM_MOUSEMOVE`; only inspects `WM_LBUTTONUP` in DPI-scaled caption Maximize button bounds `[right-98s .. right-46s, top .. top+44s]` and titlebar double-click `WM_LBUTTONDOWN`) calls `OnPreMaximizeIntent(hwnd)` *before* the click reaches the target app.
 2. Commits 1:1 frozen overlay frame 0 **first** (`RenderFrame(false)`), then masks real window (`LWA_ALPHA = 0`) for up to `130 ms` hold.
 3. `EVENT_OBJECT_LOCATIONCHANGE` (`IsZoomed` flip) upgrades the hold seamlessly into **9-Slice Elastic Morph** (`elastic_morph.hlsl`, keeping titlebar `36s`, caption buttons, side borders, and status bar `28s` at 1:1 scale), then unmasks + 1-frame overlap hold.
 
 ### Close / Hide-to-Tray
-- `EVENT_OBJECT_HIDE` / `EVENT_OBJECT_DESTROY` triggers **Voxel Teleport** dissolve from the cached GPU snapshot (`RenderFrame(false)` immediate frame 0) with a `350 ms` per-HWND dedup guard.
-- For hide-to-tray apps (`IsWindow(hwnd) && !IsWindowVisible(hwnd)`, e.g., Steam), the cached GPU snapshot is kept (WGC session paused), and `WinVfx_OpenedOnce` is cleared on `WM_SHOWWINDOW(FALSE)` so re-opening re-cloaks cleanly.
+1. **Win32 / Custom-Chrome apps**: `WinVfxHook64.dll` intercepts `WM_SHOWWINDOW(FALSE, 0)`, `WM_WINDOWPOSCHANGING(SWP_HIDEWINDOW)`, and `WM_DESTROY` (*after* any *"Save changes?"* `WM_CLOSE` prompt is resolved, while the window is still visible) and sends synchronous `SendMessageTimeoutW(..., kind = 4, 65ms)`.
+2. **UWP `ApplicationFrameWindow` (Calculator, Settings, Photos)**: `ApplicationFrameHost.exe` cloaks the window *inside* `WM_CLOSE` before calling `SW_HIDE`, and titlebar **`X`** clicks go through `ApplicationFrameTitleBarWindow` directly. Handled via companion `WH_GETMESSAGE` hook on posted `WM_CLOSE` / `SC_CLOSE` (taskbar/Alt+F4 close) + `WH_MOUSE_LL` paired `WM_LBUTTONDOWN`/`WM_LBUTTONUP` on the DPI-scaled top-right `X` button (`[right-46s .. right, top .. top+40s]`).
+3. `OnWindowClose(..., syncFlush = true)` commits exact 1:1 Voxel Teleport frame 0 (`progress = 0.0`) + `FlushGpuAndWaitCommit()` + `DwmFlush()` *before* the real window hides/cloaks/destroys; subsequent `EVENT_OBJECT_HIDE` / `EVENT_OBJECT_DESTROY` is deduplicated within `350 ms` (evicting `FrameCache` once `!IsWindow(hwnd)`, or pausing & keeping the snapshot for hide-to-tray apps like Steam).
 
 ---
 
@@ -124,10 +130,10 @@ Verified via `vfx_spike.exe` on a dual `2560×1440` desktop:
 2. **Startup LRU Cache Eviction Order**: `EnumWindows` walks top-to-bottom in Z-order; inserting in order caused bottom-most old windows to evict active foreground windows from the 12-slot LRU pool. **Fix**: Register in reverse Z-order.
 3. **Overlay Z-Order Slippage**: Previously-animated or newly-focused windows could render on top of another window's VFX. **Fix**: Re-assert `SetWindowPos(ov.hwnd, HWND_TOPMOST, ..., SWP_NOACTIVATE | SWP_NOREDRAW)` while an overlay is active.
 4. **Win11 UWP Uncloak Burst Counter**: Counting non-trackable XAML/CoreWindow `EVENT_OBJECT_UNCLOAKED` events tripped virtual-desktop-switch burst suppression and skipped Calculator `Open`. **Fix**: Only count trackable top-level app windows (threshold `>= 4` in `100 ms`).
-5. **MSVC `.shared` PE Section Zero-Init Trap**: Zero-initialized globals inside `#pragma data_seg(".shared")` are moved by MSVC into unshared `.bss`, causing hooked processes to always read `enabled == 0`. **Fix**: Pack all shared hook fields into one struct `SharedHookState g_shared = { 0x56465832u, ... }` with a non-zero magic initializer; keep PE section name `<= 8` chars (`.shared`).
+5. **MSVC `.shared` PE Section Zero-Init Trap**: Zero-initialized globals inside `#pragma data_seg(".shared")` are moved by MSVC into unshared `.bss`, causing hooked processes to always read `enabled == 0`. **Fix**: Pack all shared hook fields into one struct `SharedHookState g_shared = { 0x56465834u, ... }` with a non-zero magic initializer; keep PE section name `<= 8` chars (`.shared`).
 6. **`TrayApp::WndProc` `WM_NCCREATE` Bug**: Calling `DefWindowProcW(hwnd_, ...)` before `hwnd_` was assigned returned `0`, failing `CreateWindowExW` and silently breaking tray icon, `SHELLHOOK`, and `WinVfxHook_Install`. **Fix**: Set `self->hwnd_ = hwnd;` inside `WM_NCCREATE` and test `TrayApp::Init()` in `winvfx_tests`.
-7. **`HCBT_CREATEWND` Pre-`WM_NCCREATE` Failure & UIPI**: `SetLayeredWindowAttributes` fails inside `HCBT_CREATEWND` before `WM_NCCREATE` completes, and AppContainer apps are blocked from posting to our host HWND without `ChangeWindowMessageFilterEx(hwnd_, wmHookShow_, MSGFLT_ALLOW, nullptr)`. **Fix**: Switched to `WH_CALLWNDPROC` + in-process `DWMWA_CLOAK` + `ChangeWindowMessageFilterEx`.
-8. **AppContainer / MSIX DLL Load ACL**: Windows blocks `SetWindowsHookExW` from loading a DLL into AppContainer apps (WhatsApp, Snipping Tool, Store Notepad) unless the DLL grants Read+Execute to `ALL APPLICATION PACKAGES` (`*S-1-15-2-1`). **Fix**: CMake post-build `icacls "$<TARGET_FILE:WinVfxHook64>" /grant "*S-1-15-2-1:(RX)" /Q`.
+7. **`HCBT_CREATEWND` Pre-`WM_NCCREATE` Failure & UIPI**: `SetLayeredWindowAttributes` fails inside `HCBT_CREATEWND` before `WM_NCCREATE` completes, and AppContainer apps are blocked from posting to our host HWND without `ChangeWindowMessageFilterEx(hwnd_, wmHookShow_, MSGFLT_ALLOW, nullptr)`. **Fix**: Use `WH_CALLWNDPROC` + `WH_CBT` (`HCBT_MINMAX` *only*, never `HCBT_CREATEWND`) + in-process `DWMWA_CLOAK` + `ChangeWindowMessageFilterEx`.
+8. **AppContainer / MSIX / LPAC DLL Load ACL**: Windows blocks `SetWindowsHookExW` from loading a DLL into AppContainer & LPAC apps (WhatsApp, Snipping Tool, Store Notepad) unless the DLL grants Read+Execute to both `ALL APPLICATION PACKAGES` (`*S-1-15-2-1`) and `ALL RESTRICTED APPLICATION PACKAGES` (`*S-1-15-2-2`). **Fix**: Two CMake post-build `icacls` grants (`*S-1-15-2-1:(RX)` and `*S-1-15-2-2:(RX)`). Note: sandboxed shells may filter DACL writes silently — verify with `icacls` after rebuilding `WinVfxHook64.dll`.
 9. **Minimized Windows Stuck Invisible on Stop/Kill**: Persistently masking minimized windows at `LWA_ALPHA = 0` left apps invisible if `WinVfx` was killed (`Stop-Process`/`taskkill`), and `main.cpp` originally unhooked `WinVfxHook64.dll` *before* `CancelAllAndRestore()`. **Fix**: Never leave idle/minimized windows masked; cloak only transiently at Restore time; always restore/uncloak *before* unhooking; added `WinVfx.exe --restore-all`.
 10. **Unguarded `HWND_BROADCAST` Uncloak & Embedded WebView2 Spawning 2nd WhatsApp Taskbar Window**:
     - `WinVfx_SetCloak(0)` broadcast without checking `WinVfx_CloakedByHook` uncloaked `WhatsApp.Root`'s own hidden background window.
@@ -135,49 +141,33 @@ Verified via `vfx_spike.exe` on a dual `2560×1440` desktop:
     - **Fix**: Guard uncloak with `GetPropW(hwnd, kPropCloaked) != nullptr`; exclude `msedgewebview2.exe`, `Chrome_WidgetWin_0`, and shell hosts everywhere; never call `SWP_FRAMECHANGED`/`RedrawWindow` on invisible windows.
 11. **`win32k` `WS_MINIMIZE` Timing Asymmetry**:
     - On **Restore**, `win32k` clears `WS_MINIMIZE` (`IsIconic == FALSE`) *before* `WM_WINDOWPOSCHANGING`.
-    - On **taskbar-click Minimize** (`ShowWindowAsync(SW_MINIMIZE)`), `win32k` sets `WS_MINIMIZE` (`IsIconic == TRUE`) *before* `WM_WINDOWPOSCHANGING(-32000, -32000)`.
-    - **Fix**: Track minimize state with harmless `WinVfx_WasMinimized` property; do not gate `notifyPreMinimize` on `!IsIconic(target)`.
+    - On **taskbar-click Minimize** (`ShowWindowAsync(SW_MINIMIZE)`), `win32k` sets `WS_MINIMIZE` (`IsIconic == TRUE`) *before* `WM_WINDOWPOSCHANGING(-32000, -32000)` — which previously false-triggered the Restore branch during Minimize.
+    - **Fix**: Companion `WH_CBT` (`HCBT_MINMAX`) + `WM_QUERYOPEN` + require `!IsIconic(hwnd)` on `WM_WINDOWPOSCHANGING` Restore (checking `WinVfx_WasMinimized` or current `GetWindowRect <= -10000`).
 12. **Locked Hook DLL During Development Rebuilds**: Desktop processes hold `WinVfxHook64.dll` mapped until they pump a message after `UnhookWindowsHookEx`. **Fix**: Broadcast `WM_NULL` after unhook; during dev builds, rename the old DLL aside (`WinVfxHook64.dll.old.<ts>`) before linking.
+13. **Stale `.shared` Hook Handle Trap After `Stop-Process` / Unclean Exit**: When `WinVfx.exe` was force-stopped while another process kept `WinVfxHook64.dll` mapped, `.shared` retained a stale non-null `g_shared.callWndHook` and dead `hostHwnd`. `if (g_shared.callWndHook) return TRUE;` caused subsequent launches to silently skip `SetWindowsHookExW`! **Fix**: Only short-circuit when `g_shared.hostPid == GetCurrentProcessId() && g_shared.hostHwnd == hostHwnd`; otherwise unhook stale handles and reinstall fresh hooks (covered by `winvfx_tests`).
+14. **Live-Uncloak Flash on Cache-Miss 1st Restore & Cold Open**: Uncloaking an already-minimized window (e.g., Steam) inside `OnWindowRestore` to run WGC `CaptureFreshSnapshot` flashed Steam's all-black `#000000` CEF surface for 2 VSyncs and animated a black box. **Fix**: Keep cloaked and poll `PrintWindow(PW_RENDERFULLCONTENT)` non-blockingly (`ProcessPendingRestores()`, `260 ms` budget; `ProcessPendingOpens()`, `380 ms` budget); never uncloak-then-remask.
+15. **Voxel Teleport Backface Overdraw & Mirrored UVs at `z = 0`**: `DrawVoxelTeleport` bound `rsNoCull_` with `D3D11_COMPARISON_LESS_EQUAL`, causing each cube's horizontally-mirrored back face (`+Z`) to overdraw its front face (`-Z`) whenever `voxelDepth == 0` (at rest on Open/Close), scrambling text and duplicating top/left borders. **Fix**: Bind `rsBackCull_` + `D3D11_COMPARISON_LESS`.
+16. **UWP `ApplicationFrameWindow` Pre-`SW_HIDE` Cloaking & `X`-Button Bypass**: `WH_CALLWNDPROC` does not see *posted* `WM_CLOSE` messages, and clicking a UWP titlebar `X` goes through `ApplicationFrameTitleBarWindow` directly, cloaking the window *before* `SW_HIDE`. **Fix**: Companion `WH_GETMESSAGE` hook for posted `WM_CLOSE`/`SC_CLOSE` + `WH_MOUSE_LL` paired caption `X` click on `ApplicationFrameWindow` triggering synchronous `OnWindowClose(..., syncFlush = true)`.
 
 ---
 
-## 6. Known Remaining Issues & Areas for Review
+## 6. Status & Next Planned Improvements
 
-These are the exact areas worth investigating in the next review session:
+### A. Frame-0 Blink & Visual Handoff Audit (`v0.1.3` — Resolved & Verified)
+Verified **0 blink frames** via `vfx_diag.exe` VSync filmstrip capture across all target scenarios:
+- **Win11 Notepad**: Open, Minimize, Restore 1 & 2 across Monitor 0 and Monitor 1 (`0` blink frames).
+- **Real Steam (`steamwebhelper.exe` / `SDL_app`)**: Cold 1st Restore while already minimized (`0` blink frames; full-color Store UI animated cleanly).
+- **Borderless `SDL_app` (`SteamSim`)**: Open & Restore (`0` blink frames).
+- **UWP Calculator (`ApplicationFrameWindow`)**: Open, Minimize, Restore, taskbar Close, and caption `X` Close (`0` blink frames; razor-sharp 1:1 un-mirrored Voxel Teleport).
 
-### A. Residual Rare Blink on Minimize / Restore / Open (Primary Review Target)
-Although **much** improved after `v0.1.2`, a subtle blink still occurs **just before the effect starts**, with a very telling visual signature:
-- **Most apps (e.g., Win11 Notepad)**: an **empty window frame** (border/shadow with empty interior) flashes right before the effect starts.
-- **Steam (`steamwebhelper.exe`)**: an **all-black (`#000000`) client rect** flashes right before the effect starts.
+*Remaining inherent Windows platform boundaries (non-bugs):*
+- **Elevated (Admin) apps**: UIPI blocks standard-IL hooks and `SetWindowLongPtr` (would require signed `uiAccess="true"` or running elevated).
+- **32-bit (WOW64) apps**: `WinVfxHook64.dll` hooks 64-bit processes; 32-bit apps fall back to `CREATE-PREMASK` / out-of-process events unless a companion `WinVfxHook32.dll` + helper process is added later.
 
-That exact signature narrows the root cause down to **frame-0 cloaking happening too late or being skipped** (not post-uncloak occlusion repaint):
-
-1. **Borderless / Custom-Chrome Apps Skipped by `CbtHook.cpp` (Explains Steam's All-Black Flash!)**:
-   - `IsEligibleTopLevelWindow()` in `src/hook/CbtHook.cpp` currently requires `(style & (WS_CAPTION | WS_SYSMENU)) == (WS_CAPTION | WS_SYSMENU)` or a hardcoded class allowlist (`ApplicationFrameWindow`, `Chrome_WidgetWin_1`, `MozillaWindowClass`, `CASCADIA_HOSTING_WINDOW_CLASS`, `XamlWindow`).
-   - Steam (`steamwebhelper.exe`, class `SDL_app`) and many modern custom-chrome apps (Discord, Spotify, Electron frameless windows) omit `WS_CAPTION` and are therefore **skipped by `WinVfxHook64.dll`**, falling back to out-of-process `EVENT_SYSTEM_MINIMIZEEND` — where Chromium/CEF briefly displays its black `#000000` un-repainted surface for 1 frame before we mask it!
-   - **Recommended Fix**: Broaden `IsEligibleTopLevelWindow()` in `CbtHook.cpp` (e.g., include `SDL_app`, or accept unowned non-toolwindow non-child windows with `WS_MINIMIZEBOX` or `WS_SYSMENU` or `WS_THICKFRAME`!).
-2. **Empty Non-Client Frame Flash Before Effect Starts (Explains Notepad's Empty Frame!)**:
-   - Two mechanisms cause an empty DWM border/shadow frame right before the effect starts:
-     - **On `Open`**: If `DWMWA_CLOAK = TRUE` is only applied in `WM_SHOWWINDOW` / `WM_WINDOWPOSCHANGING` instead of earlier at `WM_CREATE`, or if `WinVfxHook64.dll` wasn't triggered and it fell back to `[CREATE-PREMASK]` (`LWA_ALPHA = 0`), Windows 11 DWM can draw the rounded non-client border/shadow frame for 1 tick before client content paints (and `LWA_ALPHA = 0` does not always suppress DWM's initial non-client border/shadow on WinUI 3 windows the way `DWMWA_CLOAK = TRUE` does).
-     - **On `Restore`**: Check `--console` to confirm whether Notepad hits `[HOOK-CLOAK] ... Restore` → `[PLAY-CLOAKED] Restore` or falls back to `[PLAY] Restore`. On taskbar-click Restore, `win32k` may send `WM_NCACTIVATE` / `WM_NCPAINT` or commit the non-client frame before `WM_WINDOWPOSCHANGING` fires; also verify `WinVfxHook64.dll`'s `ALL APPLICATION PACKAGES` ACL works for `Microsoft.WindowsNotepad` (and check if `WM_CREATE` cloaking + `DwmFlush()` on `SC_RESTORE` / `WM_WINDOWPOSCHANGING` eliminates the empty frame completely).
-   - **Note on `DWMWA_NCRENDERING_POLICY`**: Disabling DWM non-client rendering (`DWMNCRP_DISABLED`) falls back to classic Win32 frame painting rather than hiding the frame — only `DWMWA_CLOAK = TRUE` applied *before* DWM's first non-client frame commit hides both the border/shadow and the interior cleanly.
-3. **Taskbar-Click Minimize GPU Fence vs `DwmFlush()`**:
-   - On taskbar-click Minimize (`explorer.exe` → `ShowWindowAsync(SW_MINIMIZE)`), verify `ID3D11DeviceContext::Flush()` before `DwmFlush()` (or `DCompositionWaitForCompositorClock`) so D3D11 overlay frame 0 is guaranteed retired on the GPU before `DwmFlush()` returns to the minimizing app.
-4. **Unhooked / Elevated / 32-Bit Apps**:
-   - Check `--console` on the blinking app: did it print `[HOOK-CLOAK]` + `[PLAY-CLOAKED] Restore` and `[PLAY-SYNC] Minimize`?
-   - If not:
-     - **Elevated (Admin) apps** (e.g., Admin PowerShell / Admin VS / Task Manager elevated): UIPI blocks `WH_CALLWNDPROC` and `SetWindowLongPtr`. (Only solvable via signed `uiAccess="true"` manifest or running elevated.)
-     - **32-bit (WOW64) apps**: `WinVfxHook64.dll` only hooks 64-bit processes; 32-bit apps need a matching `WinVfxHook32.dll` + tiny 32-bit host helper process.
-     - **Apps minimizing via `SW_HIDE` / custom taskbar logic** (Electron/Chromium/WebView2 custom frames) that bypass `WM_SYSCOMMAND(SC_MINIMIZE)`.
-5. **`RenderFrame(false)` + `StepAndRender()` Double-Frame Jump**:
-   - On `OnWindowMinimize(..., syncFlush=true)`: `RenderFrame(false)` draws `progress = 0.0` (exact 1:1 window), then `DwmFlush()` waits up to `16.6 ms`, and then `StepAndRender()` starts advancing `elapsedSec` from `0.0`. Verify `hasPrevFrameTime_` resets cleanly and `EnsureTopmost` runs *before* `DwmFlush()` (it currently does inside `RenderFrame(false)`).
-6. **Restore First-Frame Handoff When `OnHookWindowShown(hwnd, 2)` Arrives *After* `EVENT_SYSTEM_MINIMIZEEND`**:
-   - In `OnWindowRestore`, we added a live `DWMWA_CLOAKED` check (`cloakedVal & DWM_CLOAKED_APP`). However, if `OnWindowRestore` runs *before* `wmHookShow(hwnd, 2)` is dequeued, `pendingRestoreCloaks_` is added *after* `OnWindowRestore` already started `active_`, then immediately pruned on the next `CheckPreMaskExpiry()` (harmless, since `animating == true`). Still worth auditing for any rapid double-click minimize/restore interruption edge case!
-
-### B. Other Planned Improvements (Not Yet Implemented)
-- **Keyboard Maximize/Unmaximize (`Win+Up` / `Win+Down`)**: Currently mouse clicks get `[PLAY-SEAMLESS]` via `WH_MOUSE_LL` pre-mask hold, while keyboard shortcuts fall back to out-of-process `LOCATIONCHANGE` (1-frame blink). Can be made zero-blink using the same `WH_CALLWNDPROC` `SC_MAXIMIZE` / `DwmFlush()` pattern as Minimize.
-- **Persistent Config & Exclusions**: Save tray preferences and per-app exclusions to `%APPDATA%/WinVfx/config.json` (currently in-memory defaults).
+### B. Planned Improvements (Ready for Next Phase!)
 - **VFX Library Expansion**: Add Glass Shatter (Voronoi shards), Portal/Wormhole, Fire/Pixel Dissolve, Compiz Wobbly Windows (live drag), and particle trails for Voxel Teleport.
+- **Keyboard Maximize/Unmaximize (`Win+Up` / `Win+Down`)**: Currently mouse clicks get `[PLAY-SEAMLESS]` via `WH_MOUSE_LL` pre-mask hold, while keyboard shortcuts fall back to out-of-process `LOCATIONCHANGE` (1-frame blink). Can be made zero-blink via `HCBT_MINMAX` (`SW_MAXIMIZE` / `SW_RESTORE` from zoomed) + `DwmFlush()`.
+- **Persistent Config & Exclusions**: Save tray preferences and per-app exclusions to `%APPDATA%/WinVfx/config.json` (currently in-memory defaults).
 
 ---
 
@@ -194,8 +184,12 @@ cmake --build c:\Dev\Vibe\Windows\build --config Release -- /m:1 /nr:false
 $dll = "c:\Dev\Vibe\Windows\build\Release\WinVfxHook64.dll"
 if (Test-Path $dll) { Rename-Item $dll ("WinVfxHook64.dll.old." + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) -Force }
 
-# Run automated unit + hardware D3D11 shader compilation + hook tests (29 checks)
+# Run automated unit + hardware D3D11 shader compilation + hook tests (30 checks)
 c:\Dev\Vibe\Windows\build\Release\winvfx_tests.exe
+
+# Run automated VSync filmstrip blink regression suite (writes labeled PNG contact sheets + correlated timelines)
+c:\Dev\Vibe\Windows\build\Release\vfx_diag.exe --out c:\Dev\Vibe\Windows\diag_out
+c:\Dev\Vibe\Windows\build\Release\vfx_diag.exe --only calc --out c:\Dev\Vibe\Windows\diag_calc
 
 # Run live app with diagnostic console
 Start-Process c:\Dev\Vibe\Windows\build\Release\WinVfx.exe -ArgumentList "--console"

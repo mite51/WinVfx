@@ -98,7 +98,7 @@ bool EffectRenderer::BuildSharedStatesAndGeometry() {
 
     ds.DepthEnable = TRUE;
     ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
-    ds.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+    ds.DepthFunc = D3D11_COMPARISON_LESS;
     if (FAILED(dev->CreateDepthStencilState(&ds, dsEnabled_.put()))) return false;
 
     // 48x48 subdivided grid mesh
@@ -452,7 +452,10 @@ void EffectRenderer::DrawVoxelTeleport(const MonitorOverlay& ov, const RenderIte
     ctx->PSSetShaderResources(0, 1, &srv);
     ctx->PSSetSamplers(0, 1, &smp);
 
-    ctx->RSSetState(rsNoCull_.get());
+    // CRITICAL: Backface culling MUST be enabled for 3D voxel cubes! With rsNoCull_ and
+    // voxelDepth == 0 at rest (eased == 0), the horizontally-mirrored back face overdraws
+    // the front face of every flat voxel cell, scrambling text and duplicating borders.
+    ctx->RSSetState(rsBackCull_.get());
     ctx->OMSetDepthStencilState(dsEnabled_.get(), 0);
     float bf[4] = { 0, 0, 0, 0 };
     ctx->OMSetBlendState(premulBlend_.get(), bf, 0xFFFFFFFF);

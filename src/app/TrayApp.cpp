@@ -244,6 +244,10 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         if (cb_.onRestoreAll) cb_.onRestoreAll();
         return TRUE;
 
+    case WM_CLOSE:
+        if (cb_.onExit) cb_.onExit();
+        return 0;
+
     case WM_ENDSESSION:
         if (wp && cb_.onExit) cb_.onExit();
         return 0;

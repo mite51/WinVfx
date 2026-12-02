@@ -127,12 +127,24 @@ int main() {
             DWORD err = GetLastError();
             if (!installed) {
                 std::printf("       WinVfxHook_Install failed in test: hwnd=%p err=%lu\n", tray.Hwnd(), err);
-            } else if (fnU) {
-                fnU();
+            }
+            // Verify re-installing with a fresh TrayApp HWND (simulating recovery after Stop-Process/crash
+            // with stale .shared hook handles) succeeds cleanly without short-circuiting!
+            BOOL reinstalled = FALSE;
+            if (installed && fnI) {
+                TrayApp tray2(trayCfg, TrayCallbacks{});
+                if (tray2.Init()) {
+                    reinstalled = fnI(tray2.Hwnd(), tray2.WmHookShow(), tray2.WmSetCloak());
+                    if (fnU) fnU();
+                    tray2.Shutdown();
+                } else if (fnU) {
+                    fnU();
+                }
             }
             tray.Shutdown();
             FreeLibrary(hDll);
             Expect(installed != FALSE, "WinVfxHook_Install succeeds with TrayApp host HWND");
+            Expect(reinstalled != FALSE, "WinVfxHook_Install recovers cleanly from stale .shared host HWND");
         }
     }
 

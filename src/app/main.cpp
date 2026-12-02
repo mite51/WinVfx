@@ -114,12 +114,36 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
     }
 
     // Optional --console flag opens a clean dedicated diagnostic console window
-    if (cmdLine && wcsstr(cmdLine, L"--console") != nullptr) {
-        if (AllocConsole()) {
-            FILE* fp = nullptr;
-            freopen_s(&fp, "CONOUT$", "w", stdout);
-            freopen_s(&fp, "CONOUT$", "w", stderr);
-            SetConsoleTitleW(L"WinVfx Diagnostics");
+    bool allowCaptureOverlay = false;
+    if (cmdLine) {
+        if (wcsstr(cmdLine, L"--allow-capture-overlay") != nullptr) {
+            allowCaptureOverlay = true;
+        }
+        if (wcsstr(cmdLine, L"--console") != nullptr) {
+            if (AllocConsole()) {
+                FILE* fp = nullptr;
+                freopen_s(&fp, "CONOUT$", "w", stdout);
+                freopen_s(&fp, "CONOUT$", "w", stderr);
+                setvbuf(stdout, nullptr, _IONBF, 0);
+                SetConsoleTitleW(L"WinVfx Diagnostics");
+            }
+        }
+        if (const wchar_t* diagFlag = wcsstr(cmdLine, L"--diag-log ")) {
+            const wchar_t* p = diagFlag + 11;
+            while (*p == L' ') ++p;
+            std::wstring logPath;
+            if (*p == L'"') {
+                ++p;
+                while (*p && *p != L'"') logPath.push_back(*p++);
+            } else {
+                while (*p && *p != L' ') logPath.push_back(*p++);
+            }
+            if (!logPath.empty()) {
+                FILE* outFp = nullptr;
+                if (_wfreopen_s(&outFp, logPath.c_str(), L"w", stdout) == 0 && outFp) {
+                    setvbuf(stdout, nullptr, _IONBF, 0);
+                }
+            }
         }
     }
 
@@ -142,6 +166,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
     }
 
     winvfx::OverlayManager overlays(d3d);
+    if (allowCaptureOverlay) {
+        overlays.SetExcludeFromCapture(false);
+    }
     if (!overlays.Init()) {
         MessageBoxW(nullptr, L"Failed to initialize DirectComposition overlays.", L"WinVfx Error", MB_OK | MB_ICONERROR);
         return 1;
@@ -188,6 +215,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
     winCbs.onPreMaximizeIntent = [&](HWND h) {
         orchestrator.OnPreMaximizeIntent(h);
     };
+    winCbs.onPreCloseIntent = [&](HWND h, const RECT& r, const std::wstring& t, const std::wstring& p) {
+        orchestrator.OnWindowClose(h, r, t, p, true);
+    };
     winCbs.onWindowCreatedPreMask = [&](HWND h) {
         orchestrator.OnWindowCreatedPreMask(h);
     };
@@ -225,8 +255,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
         tracker.OnShellWindowCreated(h);
     };
     trayCbs.onHookWindowEvent = [&](HWND h, int kind) {
-        if (kind == 3) {
-            // Synchronous Pre-Minimize: commit Genie frame 0 on top BEFORE DWM hides the real window!
+        if (kind == 3 || kind == 4) {
+            // Synchronous Pre-Minimize (3) or Pre-Close/Pre-Hide (4): commit exact 1:1 overlay
+            // frame 0 + FlushGpuAndWaitCommit + DwmFlush BEFORE DWM hides/removes the real window!
             // Uses strictly in-memory cached metadata (no SendMessage/GetWindowText back to h -> deadlock-free).
             RECT bounds{};
             std::wstring title, proc;
@@ -236,7 +267,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
                     liveBounds.left > -10000 && liveBounds.top > -10000) {
                     bounds = liveBounds;
                 }
-                orchestrator.OnWindowMinimize(h, bounds, title, proc, true);
+                if (kind == 3) {
+                    orchestrator.OnWindowMinimize(h, bounds, title, proc, true);
+                } else {
+                    orchestrator.OnWindowClose(h, bounds, title, proc, true);
+                }
             }
         } else {
             bool isRestore = (kind == 2);
@@ -265,7 +300,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
         fnHookSetEnabled = reinterpret_cast<FnHookSetEnabled>(GetProcAddress(hookDll, "WinVfxHook_SetEnabled"));
         if (fnHookInstall && fnHookUninstall && fnHookInstall(tray.Hwnd(), tray.WmHookShow(), tray.WmSetCloak())) {
             g_hookUninstallForCrash = fnHookUninstall;
-            std::printf("[WinVfx] WH_CALLWNDPROC DWM-Cloak Hook DLL active (%ls)\n", hookPath.c_str());
+            orchestrator.SetHookDllActive(true);
+            std::printf("[WinVfx] WH_CALLWNDPROC+WH_CBT DWM-Cloak Hook DLL active (%ls)\n", hookPath.c_str());
         } else {
             std::printf("[WinVfx] Hook DLL loaded but install failed (fnI=%p fnU=%p hwnd=%p err=%lu)\n",
                         reinterpret_cast<void*>(fnHookInstall), reinterpret_cast<void*>(fnHookUninstall),
