@@ -7,7 +7,7 @@ cbuffer MorphParams : register(b0)
     float  HasAfterTex;  // 1.0 if AfterTex is valid, 0.0 to render StartTex only
     float2 TexSize;      // source texture width, height in pixels
     float  DpiScale;     // per-window DPI / 96.0
-    float  _pad0;
+    float  Overshoot;    // Spring settle overshoot (default 0.012)
 };
 
 struct VSIn
@@ -29,7 +29,7 @@ float SpringEase(float t)
     t = saturate(t);
     float inv = 1.0 - t;
     float base = 1.0 - inv * inv * inv;
-    float overshoot = sin(t * 3.14159265) * 0.012 * (1.0 - t);
+    float overshoot = sin(t * 3.14159265) * Overshoot * (1.0 - t);
     return base + overshoot;
 }
 

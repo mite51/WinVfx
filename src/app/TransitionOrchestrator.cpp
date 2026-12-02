@@ -66,7 +66,9 @@ void TransitionOrchestrator::OnWindowForeground(HWND hwnd) {
 void TransitionOrchestrator::OnHookWindowShown(HWND hwnd, bool isRestore) {
     if (!hwnd || !IsWindow(hwnd)) return;
     masker_.RegisterHookCloaked(hwnd);
-    bool wantAnim = isRestore ? config_.animateRestore : config_.animateOpen;
+    bool wantAnim = isRestore
+        ? (config_.animateRestore && config_.HasEffectFor(TransitionType::Restore))
+        : (config_.animateOpen && config_.HasEffectFor(TransitionType::Open));
     if (ShouldSkipVfx() || !wantAnim) {
         masker_.UnmaskWindow(hwnd);
         return;
@@ -91,7 +93,7 @@ void TransitionOrchestrator::OnHookWindowShown(HWND hwnd, bool isRestore) {
 void TransitionOrchestrator::OnWindowCreatedPreMask(HWND hwnd) {
     // If WinVfxHook64.dll already cloaked it via DWMWA_CLOAK, do not add WS_EX_LAYERED on top!
     if (masker_.IsHookCloaked(hwnd)) return;
-    if (ShouldSkipVfx() || !config_.animateOpen) return;
+    if (ShouldSkipVfx() || !config_.animateOpen || !config_.HasEffectFor(TransitionType::Open)) return;
     if (!hwnd || !IsWindow(hwnd)) return;
 
     // When WinVfxHook64.dll is active, let the in-process DWMWA_CLOAK hook handle 64-bit apps
@@ -209,7 +211,7 @@ void TransitionOrchestrator::OnWindowOpen(HWND hwnd, const RECT& rect,
                        [hwnd](const PreMaskCreatedEntry& e) { return e.hwnd == hwnd; }),
         preMaskedCreated_.end());
 
-    if (ShouldSkipVfx() || !config_.animateOpen) {
+    if (ShouldSkipVfx() || !config_.animateOpen || !config_.HasEffectFor(TransitionType::Open)) {
         if (wasPreMasked) masker_.UnmaskWindow(hwnd);
         return;
     }
@@ -422,7 +424,7 @@ void TransitionOrchestrator::OnWindowClose(HWND hwnd, const RECT& lastRect,
 
     float prevP = 0.0f;
     bool hadPrev = FindAndCancelExisting(hwnd, &prevP);
-    if (ShouldSkipVfx() || !config_.animateClose) return;
+    if (ShouldSkipVfx() || !config_.animateClose || !config_.HasEffectFor(TransitionType::Close)) return;
     if (!snap.IsValid()) {
         std::printf("[SKIP] Close hwnd=0x%p (%ls): no cached snapshot\n", hwnd, procName.c_str());
         return;
@@ -474,7 +476,7 @@ void TransitionOrchestrator::OnWindowMinimize(HWND hwnd, const RECT& lastRect,
 
     float prevP = 0.0f;
     bool hadPrev = FindAndCancelExisting(hwnd, &prevP);
-    if (ShouldSkipVfx() || !config_.animateMinimize) return;
+    if (ShouldSkipVfx() || !config_.animateMinimize || !config_.HasEffectFor(TransitionType::Minimize)) return;
     if (!snap.IsValid()) {
         std::printf("[SKIP] Minimize hwnd=0x%p (%ls): no cached snapshot\n", hwnd, procName.c_str());
         return;
@@ -532,7 +534,7 @@ void TransitionOrchestrator::OnWindowRestore(HWND hwnd, const RECT& targetRect,
 
     float prevP = 1.0f;
     bool hadPrev = FindAndCancelExisting(hwnd, &prevP);
-    if (ShouldSkipVfx() || !config_.animateRestore) {
+    if (ShouldSkipVfx() || !config_.animateRestore || !config_.HasEffectFor(TransitionType::Restore)) {
         masker_.UnmaskWindow(hwnd);
         frameCache_.EnsureSession(hwnd, true);
         return;
@@ -690,7 +692,7 @@ void TransitionOrchestrator::OnPreMaximizeIntent(HWND hwnd) {
     hold.startProgress = 0.0f;
     hold.endProgress = 1.0f;
     hold.currentProgress = 0.0f;
-    hold.durationSec = config_.durationSec * 0.70f;
+    hold.durationSec = config_.durationSec * config_.morph.durationScale;
     hold.direction = IsZoomed(hwnd) ? -1.0f : 1.0f;
     hold.masksRealWindow = true;
     hold.isPreMaximizeHold = true;
@@ -753,7 +755,7 @@ void TransitionOrchestrator::OnWindowMaximizeToggle(HWND hwnd, const RECT& befor
     tr.startProgress = 0.0f;
     tr.endProgress = 1.0f;
     tr.currentProgress = 0.0f;
-    tr.durationSec = config_.durationSec * 0.70f;
+    tr.durationSec = config_.durationSec * config_.morph.durationScale;
     tr.direction = isMaximizing ? 1.0f : -1.0f;
     tr.masksRealWindow = true;
 
@@ -931,13 +933,36 @@ void TransitionOrchestrator::RenderFrame(bool useVsync) {
                 item.progress = tr.currentProgress;
                 item.elapsedSec = tr.elapsedSec;
                 item.direction = tr.direction;
-                item.voxelCols = config_.voxelCols;
-                item.voxelRows = config_.voxelRows;
-                item.voxelSwirl = config_.voxelSwirl;
                 item.primaryTexW = static_cast<float>(tr.primaryTex.width);
                 item.primaryTexH = static_cast<float>(tr.primaryTex.height);
                 UINT winDpi = IsWindow(tr.hwnd) ? GetDpiForWindow(tr.hwnd) : 96;
                 item.dpiScale = winDpi > 0 ? std::clamp(static_cast<float>(winDpi) / 96.0f, 1.0f, 3.0f) : 1.0f;
+
+                switch (tr.effect) {
+                case EffectKind::Genie:
+                    item.param0 = config_.genie.pinchPhase;
+                    item.param1 = config_.genie.sheen;
+                    break;
+                case EffectKind::GlassShatter:
+                    item.param0 = config_.shatter.shardCount;
+                    item.param1 = config_.shatter.spread;
+                    break;
+                case EffectKind::PortalWormhole:
+                    item.param0 = config_.portal.twist;
+                    item.param1 = config_.portal.ringGlow;
+                    break;
+                case EffectKind::FireBurn:
+                    item.param0 = config_.fire.burnFromTop ? 1.0f : 0.0f;
+                    item.param1 = config_.fire.flameWidth;
+                    item.param2 = config_.fire.emberDensity;
+                    item.param3 = config_.fire.heatShimmer;
+                    item.param4 = config_.fire.burnArea;
+                    item.param5 = static_cast<float>(static_cast<int>(config_.fire.emberMotion));
+                    break;
+                case EffectKind::ElasticMorph:
+                    item.param0 = config_.morph.overshoot;
+                    break;
+                }
 
                 renderer_.DrawItem(*ov, item);
             }

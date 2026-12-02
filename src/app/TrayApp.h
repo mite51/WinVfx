@@ -1,10 +1,12 @@
 #pragma once
 
+#include "app/SettingsDialog.h"
 #include "common/Types.h"
 
 #include <windows.h>
 #include <shellapi.h>
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace winvfx {
@@ -27,7 +29,9 @@ public:
     bool Init();
     void Shutdown();
     void ShowBalloon(const wchar_t* title, const wchar_t* text);
+    void OpenSettings();
     HWND Hwnd() const { return hwnd_; }
+    HWND SettingsHwnd() const { return settings_ ? settings_->Hwnd() : nullptr; }
     UINT WmHookShow() const { return wmHookShow_; }
     UINT WmSetCloak() const { return wmSetCloak_; }
 
@@ -40,6 +44,7 @@ private:
 
     AppConfig& config_;
     TrayCallbacks cb_;
+    std::unique_ptr<SettingsDialog> settings_;
     HWND hwnd_ = nullptr;
     HICON icon_ = nullptr;
     NOTIFYICONDATAW nid_{};

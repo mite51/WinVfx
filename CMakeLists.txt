@@ -36,6 +36,7 @@ set(WINVFX_COMMON_LIBS
     user32
     gdi32
     shell32
+    comctl32
 )
 
 # Reusable Core Library
@@ -49,6 +50,8 @@ add_library(winvfx_core STATIC
     src/render/OverlayManager.cpp
     src/render/EffectRenderer.cpp
     src/app/TransitionOrchestrator.cpp
+    src/app/ConfigStore.cpp
+    src/app/SettingsDialog.cpp
     src/app/TrayApp.cpp
 )
 

@@ -18,15 +18,18 @@ struct RenderItem {
     RectF anchorRect{};
     ID3D11ShaderResourceView* primarySrv = nullptr;
     ID3D11ShaderResourceView* secondarySrv = nullptr; // Used by ElasticMorph (after texture)
-    float progress = 0.0f;      // For Genie/Voxel: 0=full window, 1=icon; For ElasticMorph: 0=start, 1=end
+    float progress = 0.0f;      // 0 = intact flat window, 1 = fully transitioned
     float elapsedSec = 0.0f;
-    float direction = 1.0f;     // +1 = Out, -1 = In
-    int voxelCols = 32;
-    int voxelRows = 20;
-    float voxelSwirl = 1.0f;
+    float direction = 1.0f;     // +1 = Out (Min/Close), -1 = In (Open/Restore)
     float primaryTexW = 0.0f;
     float primaryTexH = 0.0f;
     float dpiScale = 1.0f;
+    float param0 = 0.0f;
+    float param1 = 0.0f;
+    float param2 = 0.0f;
+    float param3 = 0.0f;
+    float param4 = 0.0f;
+    float param5 = 0.0f;
 };
 
 class EffectRenderer {
@@ -47,7 +50,9 @@ private:
                            std::string* outError);
 
     void DrawGenie(const MonitorOverlay& overlay, const RenderItem& item);
-    void DrawVoxelTeleport(const MonitorOverlay& overlay, const RenderItem& item);
+    void DrawGlassShatter(const MonitorOverlay& overlay, const RenderItem& item);
+    void DrawPortalWormhole(const MonitorOverlay& overlay, const RenderItem& item);
+    void DrawFireBurn(const MonitorOverlay& overlay, const RenderItem& item);
     void DrawElasticMorph(const MonitorOverlay& overlay, const RenderItem& item);
 
     D3DContext& d3d_;
@@ -56,20 +61,19 @@ private:
     // Shared states
     winrt::com_ptr<ID3D11SamplerState> sampler_;
     winrt::com_ptr<ID3D11RasterizerState> rsNoCull_;
-    winrt::com_ptr<ID3D11RasterizerState> rsBackCull_;
     winrt::com_ptr<ID3D11BlendState> premulBlend_;
     winrt::com_ptr<ID3D11DepthStencilState> dsDisabled_;
     winrt::com_ptr<ID3D11DepthStencilState> dsEnabled_;
 
-    // 48x48 grid mesh (shared by Genie & ElasticMorph)
+    // 48x48 grid mesh (shared by Genie, PortalWormhole, FireBurn, ElasticMorph)
     winrt::com_ptr<ID3D11Buffer> gridVb_;
     winrt::com_ptr<ID3D11Buffer> gridIb_;
     UINT gridIndexCount_ = 0;
 
-    // Unit 3D cube mesh (instanced by VoxelTeleport)
-    winrt::com_ptr<ID3D11Buffer> cubeVb_;
-    winrt::com_ptr<ID3D11Buffer> cubeIb_;
-    UINT cubeIndexCount_ = 0;
+    // Unit quad mesh (instanced by GlassShatter Voronoi shards)
+    winrt::com_ptr<ID3D11Buffer> quadVb_;
+    winrt::com_ptr<ID3D11Buffer> quadIb_;
+    UINT quadIndexCount_ = 0;
 
     // Genie pipeline
     winrt::com_ptr<ID3D11VertexShader> genieVs_;
@@ -77,11 +81,23 @@ private:
     winrt::com_ptr<ID3D11InputLayout> genieLayout_;
     winrt::com_ptr<ID3D11Buffer> genieCb_;
 
-    // Voxel Teleport pipeline
-    winrt::com_ptr<ID3D11VertexShader> voxelVs_;
-    winrt::com_ptr<ID3D11PixelShader> voxelPs_;
-    winrt::com_ptr<ID3D11InputLayout> voxelLayout_;
-    winrt::com_ptr<ID3D11Buffer> voxelCb_;
+    // Glass Shatter (3D Voronoi shards) pipeline
+    winrt::com_ptr<ID3D11VertexShader> shatterVs_;
+    winrt::com_ptr<ID3D11PixelShader> shatterPs_;
+    winrt::com_ptr<ID3D11InputLayout> shatterLayout_;
+    winrt::com_ptr<ID3D11Buffer> shatterCb_;
+
+    // Portal / Wormhole pipeline
+    winrt::com_ptr<ID3D11VertexShader> portalVs_;
+    winrt::com_ptr<ID3D11PixelShader> portalPs_;
+    winrt::com_ptr<ID3D11InputLayout> portalLayout_;
+    winrt::com_ptr<ID3D11Buffer> portalCb_;
+
+    // Fire / Ember Burn pipeline
+    winrt::com_ptr<ID3D11VertexShader> fireVs_;
+    winrt::com_ptr<ID3D11PixelShader> firePs_;
+    winrt::com_ptr<ID3D11InputLayout> fireLayout_;
+    winrt::com_ptr<ID3D11Buffer> fireCb_;
 
     // Elastic Morph pipeline
     winrt::com_ptr<ID3D11VertexShader> morphVs_;

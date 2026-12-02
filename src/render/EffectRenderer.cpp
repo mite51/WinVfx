@@ -2,6 +2,7 @@
 
 #include <d3dcompiler.h>
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 namespace winvfx {
@@ -12,29 +13,54 @@ struct GridVertex {
     float u, v;
 };
 
-struct CubeVertex {
-    float px, py, pz;
-    float nx, ny, nz;
-    float u, v;
-};
-
 struct alignas(16) GenieCB {
     float windowRect[4];
     float anchorRect[4];
     float screenSize[2];
     float progress;
     float time;
+    float pinchPhase;
+    float sheen;
+    float pad0[2];
 };
 
-struct alignas(16) VoxelCB {
+struct alignas(16) ShatterCB {
     float windowRect[4];
     float anchorRect[4];
     float screenSize[2];
     float progress;
     float time;
     float gridSize[2];
-    float swirlAmount;
     float direction;
+    float spread;
+};
+
+struct alignas(16) PortalCB {
+    float windowRect[4];
+    float anchorRect[4];
+    float screenSize[2];
+    float progress;
+    float time;
+    float direction;
+    float twist;
+    float ringGlow;
+    float pad0;
+};
+
+struct alignas(16) FireCB {
+    float windowRect[4];
+    float anchorRect[4];
+    float screenSize[2];
+    float progress;
+    float time;
+    float direction;
+    float burnFromTop;
+    float flameWidth;
+    float emberDensity;
+    float heatShimmer;
+    float burnArea;
+    float emberMotion;
+    float pad0;
 };
 
 struct alignas(16) MorphCB {
@@ -45,7 +71,7 @@ struct alignas(16) MorphCB {
     float hasAfterTex;
     float texSize[2];
     float dpiScale;
-    float pad0;
+    float overshoot;
 };
 
 } // namespace
@@ -74,10 +100,6 @@ bool EffectRenderer::BuildSharedStatesAndGeometry() {
     rs.CullMode = D3D11_CULL_NONE;
     if (FAILED(dev->CreateRasterizerState(&rs, rsNoCull_.put()))) return false;
 
-    rs.CullMode = D3D11_CULL_BACK;
-    rs.FrontCounterClockwise = FALSE;
-    if (FAILED(dev->CreateRasterizerState(&rs, rsBackCull_.put()))) return false;
-
     // Premultiplied alpha blending for DirectComposition
     D3D11_BLEND_DESC bs{};
     bs.RenderTarget[0].BlendEnable = TRUE;
@@ -101,7 +123,7 @@ bool EffectRenderer::BuildSharedStatesAndGeometry() {
     ds.DepthFunc = D3D11_COMPARISON_LESS;
     if (FAILED(dev->CreateDepthStencilState(&ds, dsEnabled_.put()))) return false;
 
-    // 48x48 subdivided grid mesh
+    // 48x48 subdivided grid mesh (shared by Genie, PortalWormhole, FireBurn, ElasticMorph)
     constexpr uint32_t kGrid = 48;
     std::vector<GridVertex> gVerts;
     gVerts.reserve((kGrid + 1) * (kGrid + 1));
@@ -136,63 +158,25 @@ bool EffectRenderer::BuildSharedStatesAndGeometry() {
     sd.pSysMem = gIdx.data();
     if (FAILED(dev->CreateBuffer(&bd, &sd, gridIb_.put()))) return false;
 
-    // Unit 3D cube mesh (24 vertices, 36 indices; -Z is front face facing viewer in screen pixel space!)
-    // Screen Y points DOWN (+Y down), so top-left is (-0.5, -0.5, -0.5) with uv=(0,0)
-    const CubeVertex cVerts[24] = {
-        // Front face (-Z, facing viewer)
-        { -0.5f, -0.5f, -0.5f,  0,  0, -1, 0, 0 },
-        {  0.5f, -0.5f, -0.5f,  0,  0, -1, 1, 0 },
-        {  0.5f,  0.5f, -0.5f,  0,  0, -1, 1, 1 },
-        { -0.5f,  0.5f, -0.5f,  0,  0, -1, 0, 1 },
-        // Back face (+Z)
-        {  0.5f, -0.5f,  0.5f,  0,  0,  1, 0, 0 },
-        { -0.5f, -0.5f,  0.5f,  0,  0,  1, 1, 0 },
-        { -0.5f,  0.5f,  0.5f,  0,  0,  1, 1, 1 },
-        {  0.5f,  0.5f,  0.5f,  0,  0,  1, 0, 1 },
-        // Left face (-X)
-        { -0.5f, -0.5f,  0.5f, -1,  0,  0, 0.5f, 0.5f },
-        { -0.5f, -0.5f, -0.5f, -1,  0,  0, 0.5f, 0.5f },
-        { -0.5f,  0.5f, -0.5f, -1,  0,  0, 0.5f, 0.5f },
-        { -0.5f,  0.5f,  0.5f, -1,  0,  0, 0.5f, 0.5f },
-        // Right face (+X)
-        {  0.5f, -0.5f, -0.5f,  1,  0,  0, 0.5f, 0.5f },
-        {  0.5f, -0.5f,  0.5f,  1,  0,  0, 0.5f, 0.5f },
-        {  0.5f,  0.5f,  0.5f,  1,  0,  0, 0.5f, 0.5f },
-        {  0.5f,  0.5f, -0.5f,  1,  0,  0, 0.5f, 0.5f },
-        // Top face (-Y in screen coords)
-        { -0.5f, -0.5f,  0.5f,  0, -1,  0, 0.5f, 0.5f },
-        {  0.5f, -0.5f,  0.5f,  0, -1,  0, 0.5f, 0.5f },
-        {  0.5f, -0.5f, -0.5f,  0, -1,  0, 0.5f, 0.5f },
-        { -0.5f, -0.5f, -0.5f,  0, -1,  0, 0.5f, 0.5f },
-        // Bottom face (+Y in screen coords)
-        { -0.5f,  0.5f, -0.5f,  0,  1,  0, 0.5f, 0.5f },
-        {  0.5f,  0.5f, -0.5f,  0,  1,  0, 0.5f, 0.5f },
-        {  0.5f,  0.5f,  0.5f,  0,  1,  0, 0.5f, 0.5f },
-        { -0.5f,  0.5f,  0.5f,  0,  1,  0, 0.5f, 0.5f },
+    // Unit [0..1]^2 quad mesh (instanced for Voronoi glass shards)
+    const GridVertex qVerts[4] = {
+        { 0.0f, 0.0f },
+        { 1.0f, 0.0f },
+        { 1.0f, 1.0f },
+        { 0.0f, 1.0f }
     };
+    const uint32_t qIdx[6] = { 0, 1, 2, 0, 2, 3 };
+    quadIndexCount_ = 6;
 
-    uint32_t cIdx[36];
-    for (uint32_t f = 0; f < 6; ++f) {
-        uint32_t b = f * 4;
-        cIdx[f * 6 + 0] = b + 0;
-        cIdx[f * 6 + 1] = b + 1;
-        cIdx[f * 6 + 2] = b + 2;
-        cIdx[f * 6 + 3] = b + 0;
-        cIdx[f * 6 + 4] = b + 2;
-        cIdx[f * 6 + 5] = b + 3;
-    }
-    cubeIndexCount_ = 36;
-
-    bd.ByteWidth = sizeof(cVerts);
-    bd.Usage = D3D11_USAGE_IMMUTABLE;
+    bd.ByteWidth = sizeof(qVerts);
     bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    sd.pSysMem = cVerts;
-    if (FAILED(dev->CreateBuffer(&bd, &sd, cubeVb_.put()))) return false;
+    sd.pSysMem = qVerts;
+    if (FAILED(dev->CreateBuffer(&bd, &sd, quadVb_.put()))) return false;
 
-    bd.ByteWidth = sizeof(cIdx);
+    bd.ByteWidth = sizeof(qIdx);
     bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
-    sd.pSysMem = cIdx;
-    if (FAILED(dev->CreateBuffer(&bd, &sd, cubeIb_.put()))) return false;
+    sd.pSysMem = qIdx;
+    if (FAILED(dev->CreateBuffer(&bd, &sd, quadIb_.put()))) return false;
 
     // Constant buffers
     auto makeCb = [&](UINT bytes, winrt::com_ptr<ID3D11Buffer>& out) {
@@ -203,7 +187,9 @@ bool EffectRenderer::BuildSharedStatesAndGeometry() {
         return SUCCEEDED(dev->CreateBuffer(&cbd, nullptr, out.put()));
     };
     if (!makeCb(sizeof(GenieCB), genieCb_)) return false;
-    if (!makeCb(sizeof(VoxelCB), voxelCb_)) return false;
+    if (!makeCb(sizeof(ShatterCB), shatterCb_)) return false;
+    if (!makeCb(sizeof(PortalCB), portalCb_)) return false;
+    if (!makeCb(sizeof(FireCB), fireCb_)) return false;
     if (!makeCb(sizeof(MorphCB), morphCb_)) return false;
 
     return true;
@@ -263,77 +249,34 @@ bool EffectRenderer::ReloadShaders(std::string* outError) {
     auto* dev = d3d_.Device();
     bool ok = true;
 
-    // 1. Genie
-    {
+    auto reloadUvPipeline = [&](const wchar_t* filename,
+                                winrt::com_ptr<ID3D11VertexShader>& dstVs,
+                                winrt::com_ptr<ID3D11PixelShader>& dstPs,
+                                winrt::com_ptr<ID3D11InputLayout>& dstLayout) {
         winrt::com_ptr<ID3D11VertexShader> vs;
         winrt::com_ptr<ID3D11PixelShader> ps;
         winrt::com_ptr<ID3DBlob> vsBlob;
-        if (CompileShaderPair(shaderDir_ / "genie.hlsl", vs, ps, vsBlob, outError)) {
+        if (CompileShaderPair(shaderDir_ / filename, vs, ps, vsBlob, outError)) {
             D3D11_INPUT_ELEMENT_DESC desc[] = {
                 { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 }
             };
             winrt::com_ptr<ID3D11InputLayout> layout;
             if (SUCCEEDED(dev->CreateInputLayout(desc, _countof(desc),
                                                  vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), layout.put()))) {
-                genieVs_ = std::move(vs);
-                geniePs_ = std::move(ps);
-                genieLayout_ = std::move(layout);
-            } else {
-                ok = false;
+                dstVs = std::move(vs);
+                dstPs = std::move(ps);
+                dstLayout = std::move(layout);
+                return;
             }
-        } else {
-            ok = false;
         }
-    }
+        ok = false;
+    };
 
-    // 2. Voxel Teleport
-    {
-        winrt::com_ptr<ID3D11VertexShader> vs;
-        winrt::com_ptr<ID3D11PixelShader> ps;
-        winrt::com_ptr<ID3DBlob> vsBlob;
-        if (CompileShaderPair(shaderDir_ / "voxel_teleport.hlsl", vs, ps, vsBlob, outError)) {
-            D3D11_INPUT_ELEMENT_DESC desc[] = {
-                { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0 },
-                { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
-                { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0 }
-            };
-            winrt::com_ptr<ID3D11InputLayout> layout;
-            if (SUCCEEDED(dev->CreateInputLayout(desc, _countof(desc),
-                                                 vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), layout.put()))) {
-                voxelVs_ = std::move(vs);
-                voxelPs_ = std::move(ps);
-                voxelLayout_ = std::move(layout);
-            } else {
-                ok = false;
-            }
-        } else {
-            ok = false;
-        }
-    }
-
-    // 3. Elastic Morph
-    {
-        winrt::com_ptr<ID3D11VertexShader> vs;
-        winrt::com_ptr<ID3D11PixelShader> ps;
-        winrt::com_ptr<ID3DBlob> vsBlob;
-        if (CompileShaderPair(shaderDir_ / "elastic_morph.hlsl", vs, ps, vsBlob, outError)) {
-            D3D11_INPUT_ELEMENT_DESC desc[] = {
-                { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 }
-            };
-            winrt::com_ptr<ID3D11InputLayout> layout;
-            if (SUCCEEDED(dev->CreateInputLayout(desc, _countof(desc),
-                                                 vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), layout.put()))) {
-                morphVs_ = std::move(vs);
-                morphPs_ = std::move(ps);
-                morphLayout_ = std::move(layout);
-            } else {
-                ok = false;
-            }
-        } else {
-            ok = false;
-        }
-    }
-
+    reloadUvPipeline(L"genie.hlsl", genieVs_, geniePs_, genieLayout_);
+    reloadUvPipeline(L"glass_shatter.hlsl", shatterVs_, shatterPs_, shatterLayout_);
+    reloadUvPipeline(L"portal_wormhole.hlsl", portalVs_, portalPs_, portalLayout_);
+    reloadUvPipeline(L"fire_burn.hlsl", fireVs_, firePs_, fireLayout_);
+    reloadUvPipeline(L"elastic_morph.hlsl", morphVs_, morphPs_, morphLayout_);
     return ok;
 }
 
@@ -344,8 +287,14 @@ void EffectRenderer::DrawItem(const MonitorOverlay& overlay, const RenderItem& i
     case EffectKind::Genie:
         DrawGenie(overlay, item);
         break;
-    case EffectKind::VoxelTeleport:
-        DrawVoxelTeleport(overlay, item);
+    case EffectKind::GlassShatter:
+        DrawGlassShatter(overlay, item);
+        break;
+    case EffectKind::PortalWormhole:
+        DrawPortalWormhole(overlay, item);
+        break;
+    case EffectKind::FireBurn:
+        DrawFireBurn(overlay, item);
         break;
     case EffectKind::ElasticMorph:
         DrawElasticMorph(overlay, item);
@@ -373,6 +322,8 @@ void EffectRenderer::DrawGenie(const MonitorOverlay& ov, const RenderItem& item)
     cb.screenSize[1] = static_cast<float>(ov.height);
     cb.progress = item.progress;
     cb.time = item.elapsedSec;
+    cb.pinchPhase = std::clamp(item.param0 > 0.05f ? item.param0 : 0.55f, 0.25f, 0.90f);
+    cb.sheen = std::clamp(item.param1, 0.0f, 0.50f);
 
     ctx->UpdateSubresource(genieCb_.get(), 0, nullptr, &cb, 0, 0);
 
@@ -391,6 +342,7 @@ void EffectRenderer::DrawGenie(const MonitorOverlay& ov, const RenderItem& item)
     ctx->VSSetConstantBuffers(0, 1, &cbuf);
 
     ctx->PSSetShader(geniePs_.get(), nullptr, 0);
+    ctx->PSSetConstantBuffers(0, 1, &cbuf);
     ctx->PSSetShaderResources(0, 1, &srv);
     ctx->PSSetSamplers(0, 1, &smp);
 
@@ -405,16 +357,22 @@ void EffectRenderer::DrawGenie(const MonitorOverlay& ov, const RenderItem& item)
     ctx->PSSetShaderResources(0, 1, &nullSrv);
 }
 
-void EffectRenderer::DrawVoxelTeleport(const MonitorOverlay& ov, const RenderItem& item) {
-    if (!voxelVs_ || !voxelPs_) return;
+void EffectRenderer::DrawGlassShatter(const MonitorOverlay& ov, const RenderItem& item) {
+    if (!shatterVs_ || !shatterPs_) return;
     auto* ctx = d3d_.Context();
 
     float ox = static_cast<float>(ov.bounds.left);
     float oy = static_cast<float>(ov.bounds.top);
-    int cols = std::clamp(item.voxelCols, 4, 80);
-    int rows = std::clamp(item.voxelRows, 4, 60);
+    float w = std::max(1.0f, item.startRect.Width());
+    float h = std::max(1.0f, item.startRect.Height());
 
-    VoxelCB cb{};
+    // Aspect-adaptive shard density driven by per-effect Shard Count setting
+    float targetShards = std::clamp(item.param0 > 10.0f ? item.param0 : 135.0f, 36.0f, 280.0f);
+    float targetShardPx = std::clamp(std::sqrt(w * h / targetShards), 34.0f, 180.0f);
+    int cols = std::clamp(static_cast<int>(std::round(w / targetShardPx)), 4, 22);
+    int rows = std::clamp(static_cast<int>(std::round(h / targetShardPx)), 4, 18);
+
+    ShatterCB cb{};
     cb.windowRect[0] = item.startRect.left - ox;
     cb.windowRect[1] = item.startRect.top - oy;
     cb.windowRect[2] = item.startRect.right - ox;
@@ -429,38 +387,153 @@ void EffectRenderer::DrawVoxelTeleport(const MonitorOverlay& ov, const RenderIte
     cb.time = item.elapsedSec;
     cb.gridSize[0] = static_cast<float>(cols);
     cb.gridSize[1] = static_cast<float>(rows);
-    cb.swirlAmount = item.voxelSwirl;
     cb.direction = item.direction;
+    cb.spread = std::clamp(item.param1 > 0.05f ? item.param1 : 1.0f, 0.3f, 2.5f);
 
-    ctx->UpdateSubresource(voxelCb_.get(), 0, nullptr, &cb, 0, 0);
+    ctx->UpdateSubresource(shatterCb_.get(), 0, nullptr, &cb, 0, 0);
 
-    UINT stride = sizeof(CubeVertex), offset = 0;
-    ID3D11Buffer* vb = cubeVb_.get();
-    ID3D11Buffer* cbuf = voxelCb_.get();
+    UINT stride = sizeof(GridVertex), offset = 0;
+    ID3D11Buffer* vb = quadVb_.get();
+    ID3D11Buffer* cbuf = shatterCb_.get();
     ID3D11SamplerState* smp = sampler_.get();
     ID3D11ShaderResourceView* srv = item.primarySrv;
 
-    ctx->IASetInputLayout(voxelLayout_.get());
+    ctx->IASetInputLayout(shatterLayout_.get());
     ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
-    ctx->IASetIndexBuffer(cubeIb_.get(), DXGI_FORMAT_R32_UINT, 0);
+    ctx->IASetIndexBuffer(quadIb_.get(), DXGI_FORMAT_R32_UINT, 0);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    ctx->VSSetShader(voxelVs_.get(), nullptr, 0);
+    ctx->VSSetShader(shatterVs_.get(), nullptr, 0);
     ctx->VSSetConstantBuffers(0, 1, &cbuf);
 
-    ctx->PSSetShader(voxelPs_.get(), nullptr, 0);
+    ctx->PSSetShader(shatterPs_.get(), nullptr, 0);
+    ctx->PSSetConstantBuffers(0, 1, &cbuf);
     ctx->PSSetShaderResources(0, 1, &srv);
     ctx->PSSetSamplers(0, 1, &smp);
 
-    // CRITICAL: Backface culling MUST be enabled for 3D voxel cubes! With rsNoCull_ and
-    // voxelDepth == 0 at rest (eased == 0), the horizontally-mirrored back face overdraws
-    // the front face of every flat voxel cell, scrambling text and duplicating borders.
-    ctx->RSSetState(rsBackCull_.get());
+    // Single-quad shards tumble in full 3D so both sides stay visible with hardware depth occlusion
+    ctx->RSSetState(rsNoCull_.get());
     ctx->OMSetDepthStencilState(dsEnabled_.get(), 0);
     float bf[4] = { 0, 0, 0, 0 };
     ctx->OMSetBlendState(premulBlend_.get(), bf, 0xFFFFFFFF);
 
-    ctx->DrawIndexedInstanced(cubeIndexCount_, static_cast<UINT>(cols * rows), 0, 0, 0);
+    ctx->DrawIndexedInstanced(quadIndexCount_, static_cast<UINT>(cols * rows), 0, 0, 0);
+
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    ctx->PSSetShaderResources(0, 1, &nullSrv);
+}
+
+void EffectRenderer::DrawPortalWormhole(const MonitorOverlay& ov, const RenderItem& item) {
+    if (!portalVs_ || !portalPs_) return;
+    auto* ctx = d3d_.Context();
+
+    float ox = static_cast<float>(ov.bounds.left);
+    float oy = static_cast<float>(ov.bounds.top);
+
+    PortalCB cb{};
+    cb.windowRect[0] = item.startRect.left - ox;
+    cb.windowRect[1] = item.startRect.top - oy;
+    cb.windowRect[2] = item.startRect.right - ox;
+    cb.windowRect[3] = item.startRect.bottom - oy;
+    cb.anchorRect[0] = item.anchorRect.left - ox;
+    cb.anchorRect[1] = item.anchorRect.top - oy;
+    cb.anchorRect[2] = item.anchorRect.right - ox;
+    cb.anchorRect[3] = item.anchorRect.bottom - oy;
+    cb.screenSize[0] = static_cast<float>(ov.width);
+    cb.screenSize[1] = static_cast<float>(ov.height);
+    cb.progress = item.progress;
+    cb.time = item.elapsedSec;
+    cb.direction = item.direction;
+    cb.twist = std::clamp(item.param0 > 0.05f ? item.param0 : 1.0f, 0.25f, 2.5f);
+    cb.ringGlow = std::clamp(item.param1, 0.0f, 2.5f);
+
+    ctx->UpdateSubresource(portalCb_.get(), 0, nullptr, &cb, 0, 0);
+
+    UINT stride = sizeof(GridVertex), offset = 0;
+    ID3D11Buffer* vb = gridVb_.get();
+    ID3D11Buffer* cbuf = portalCb_.get();
+    ID3D11SamplerState* smp = sampler_.get();
+    ID3D11ShaderResourceView* srv = item.primarySrv;
+
+    ctx->IASetInputLayout(portalLayout_.get());
+    ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+    ctx->IASetIndexBuffer(gridIb_.get(), DXGI_FORMAT_R32_UINT, 0);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    ctx->VSSetShader(portalVs_.get(), nullptr, 0);
+    ctx->VSSetConstantBuffers(0, 1, &cbuf);
+
+    ctx->PSSetShader(portalPs_.get(), nullptr, 0);
+    ctx->PSSetConstantBuffers(0, 1, &cbuf);
+    ctx->PSSetShaderResources(0, 1, &srv);
+    ctx->PSSetSamplers(0, 1, &smp);
+
+    ctx->RSSetState(rsNoCull_.get());
+    ctx->OMSetDepthStencilState(dsDisabled_.get(), 0);
+    float bf[4] = { 0, 0, 0, 0 };
+    ctx->OMSetBlendState(premulBlend_.get(), bf, 0xFFFFFFFF);
+
+    ctx->DrawIndexed(gridIndexCount_, 0, 0);
+
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    ctx->PSSetShaderResources(0, 1, &nullSrv);
+}
+
+void EffectRenderer::DrawFireBurn(const MonitorOverlay& ov, const RenderItem& item) {
+    if (!fireVs_ || !firePs_) return;
+    auto* ctx = d3d_.Context();
+
+    float ox = static_cast<float>(ov.bounds.left);
+    float oy = static_cast<float>(ov.bounds.top);
+
+    FireCB cb{};
+    cb.windowRect[0] = item.startRect.left - ox;
+    cb.windowRect[1] = item.startRect.top - oy;
+    cb.windowRect[2] = item.startRect.right - ox;
+    cb.windowRect[3] = item.startRect.bottom - oy;
+    cb.anchorRect[0] = item.anchorRect.left - ox;
+    cb.anchorRect[1] = item.anchorRect.top - oy;
+    cb.anchorRect[2] = item.anchorRect.right - ox;
+    cb.anchorRect[3] = item.anchorRect.bottom - oy;
+    cb.screenSize[0] = static_cast<float>(ov.width);
+    cb.screenSize[1] = static_cast<float>(ov.height);
+    cb.progress = item.progress;
+    cb.time = item.elapsedSec;
+    cb.direction = item.direction;
+    cb.burnFromTop = item.param0;
+    cb.flameWidth = std::clamp(item.param1 > 0.05f ? item.param1 : 1.0f, 0.35f, 2.0f);
+    cb.emberDensity = std::clamp(item.param2, 0.0f, 2.5f);
+    cb.heatShimmer = std::clamp(item.param3, 0.0f, 2.5f);
+    cb.burnArea = std::clamp(item.param4 > 0.05f ? item.param4 : 1.0f, 0.20f, 2.5f);
+    cb.emberMotion = std::clamp(item.param5, 0.0f, 4.0f);
+
+    ctx->UpdateSubresource(fireCb_.get(), 0, nullptr, &cb, 0, 0);
+
+    UINT stride = sizeof(GridVertex), offset = 0;
+    ID3D11Buffer* vb = gridVb_.get();
+    ID3D11Buffer* cbuf = fireCb_.get();
+    ID3D11SamplerState* smp = sampler_.get();
+    ID3D11ShaderResourceView* srv = item.primarySrv;
+
+    ctx->IASetInputLayout(fireLayout_.get());
+    ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+    ctx->IASetIndexBuffer(gridIb_.get(), DXGI_FORMAT_R32_UINT, 0);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    ctx->VSSetShader(fireVs_.get(), nullptr, 0);
+    ctx->VSSetConstantBuffers(0, 1, &cbuf);
+
+    ctx->PSSetShader(firePs_.get(), nullptr, 0);
+    ctx->PSSetConstantBuffers(0, 1, &cbuf);
+    ctx->PSSetShaderResources(0, 1, &srv);
+    ctx->PSSetSamplers(0, 1, &smp);
+
+    ctx->RSSetState(rsNoCull_.get());
+    ctx->OMSetDepthStencilState(dsDisabled_.get(), 0);
+    float bf[4] = { 0, 0, 0, 0 };
+    ctx->OMSetBlendState(premulBlend_.get(), bf, 0xFFFFFFFF);
+
+    ctx->DrawIndexed(gridIndexCount_, 0, 0);
 
     ID3D11ShaderResourceView* nullSrv = nullptr;
     ctx->PSSetShaderResources(0, 1, &nullSrv);
@@ -489,6 +562,7 @@ void EffectRenderer::DrawElasticMorph(const MonitorOverlay& ov, const RenderItem
     cb.texSize[0] = item.primaryTexW > 0.0f ? item.primaryTexW : item.startRect.Width();
     cb.texSize[1] = item.primaryTexH > 0.0f ? item.primaryTexH : item.startRect.Height();
     cb.dpiScale = item.dpiScale > 0.5f ? item.dpiScale : 1.0f;
+    cb.overshoot = std::clamp(item.param0, 0.0f, 0.06f);
 
     ctx->UpdateSubresource(morphCb_.get(), 0, nullptr, &cb, 0, 0);
 

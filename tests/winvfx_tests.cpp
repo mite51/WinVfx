@@ -1,3 +1,4 @@
+#include "app/ConfigStore.h"
 #include "app/TransitionOrchestrator.h"
 #include "app/TrayApp.h"
 #include "capture/D3DContext.h"
@@ -71,6 +72,7 @@ int main() {
 
     // 4. Window class exclusion filter
     Expect(WindowFilter::IsExcludedClassName(L"WinVfxOverlayClass"), "Filter excludes WinVfxOverlayClass");
+    Expect(WindowFilter::IsExcludedClassName(L"WinVfxSettingsClass"), "Filter excludes WinVfxSettingsClass");
     Expect(WindowFilter::IsExcludedClassName(L"Shell_TrayWnd"), "Filter excludes Shell_TrayWnd");
     Expect(WindowFilter::IsExcludedClassName(L"Shell_SecondaryTrayWnd"), "Filter excludes Shell_SecondaryTrayWnd");
     Expect(WindowFilter::IsExcludedClassName(L"Chrome_WidgetWin_0"), "Filter excludes Chrome_WidgetWin_0");
@@ -78,21 +80,106 @@ int main() {
     Expect(!WindowFilter::IsExcludedClassName(L"Chrome_WidgetWin_1"), "Filter allows Chrome_WidgetWin_1");
     Expect(!WindowFilter::IsExcludedClassName(L"CASCADIA_HOSTING_WINDOW_CLASS"), "Filter allows Windows Terminal");
 
-    // 5. Effect preset routing
+    // 5. Multi-effect checkbox routing & random selection
     AppConfig cfg{};
-    cfg.preset = EffectPreset::Hybrid;
-    Expect(cfg.EffectFor(TransitionType::Open) == EffectKind::VoxelTeleport, "Hybrid preset: Open -> VoxelTeleport");
-    Expect(cfg.EffectFor(TransitionType::Close) == EffectKind::VoxelTeleport, "Hybrid preset: Close -> VoxelTeleport");
-    Expect(cfg.EffectFor(TransitionType::Minimize) == EffectKind::Genie, "Hybrid preset: Minimize -> Genie");
-    Expect(cfg.EffectFor(TransitionType::Restore) == EffectKind::Genie, "Hybrid preset: Restore -> Genie");
-    Expect(cfg.EffectFor(TransitionType::Maximize) == EffectKind::ElasticMorph, "Hybrid preset: Maximize -> ElasticMorph");
+    cfg.enableGenie = true;
+    cfg.enableGlassShatter = false;
+    cfg.enablePortalWormhole = false;
+    cfg.enableFireBurn = false;
+    cfg.genieForMinRestore = false;
+    Expect(cfg.EffectFor(TransitionType::Open) == EffectKind::Genie, "Single Genie checked: Open -> Genie");
+    Expect(cfg.EffectFor(TransitionType::Close) == EffectKind::Genie, "Single Genie checked: Close -> Genie");
+    Expect(cfg.EffectFor(TransitionType::Minimize) == EffectKind::Genie, "Single Genie checked: Minimize -> Genie");
+    Expect(cfg.EffectFor(TransitionType::Restore) == EffectKind::Genie, "Single Genie checked: Restore -> Genie");
+    Expect(cfg.EffectFor(TransitionType::Maximize) == EffectKind::ElasticMorph, "Maximize always -> ElasticMorph");
 
-    // 6. Voxel 3D perspective exact screen-plane lock check (z = 0 => exact 1:1 pixel match)
+    cfg.enableGenie = false;
+    cfg.enableGlassShatter = true;
+    Expect(cfg.EffectFor(TransitionType::Open) == EffectKind::GlassShatter, "Single GlassShatter checked: Open -> GlassShatter");
+    Expect(cfg.EffectFor(TransitionType::Minimize) == EffectKind::GlassShatter, "Single GlassShatter checked: Minimize -> GlassShatter");
+    cfg.genieForMinRestore = true;
+    Expect(cfg.EffectFor(TransitionType::Close) == EffectKind::GlassShatter, "Hybrid toggle: Close stays GlassShatter");
+    Expect(cfg.EffectFor(TransitionType::Minimize) == EffectKind::Genie, "Hybrid toggle: Minimize uses Genie");
+
+    // Multiple active effects -> random selection strictly from checked pool
+    cfg.genieForMinRestore = false;
+    cfg.enableGlassShatter = true;
+    cfg.enableFireBurn = true;
+    cfg.enablePortalWormhole = false;
+    cfg.enableGenie = false;
+    {
+        uint32_t seed = 0x12345678u;
+        int shatterHits = 0, fireHits = 0, invalidHits = 0;
+        for (int i = 0; i < 64; ++i) {
+            EffectKind k = cfg.EffectFor(TransitionType::Close, &seed);
+            if (k == EffectKind::GlassShatter) shatterHits++;
+            else if (k == EffectKind::FireBurn) fireHits++;
+            else invalidHits++;
+        }
+        Expect(shatterHits > 0 && fireHits > 0 && invalidHits == 0,
+               "Multiple effects checked: random selection hits all enabled effects and zero disabled ones");
+    }
+    Expect(cfg.fire.burnFromTop, "FireBurn defaults to top-down burn on Close/Minimize");
+
+    // Zero primary effects checked -> HasEffectFor returns false for Open/Close
+    cfg.enableGlassShatter = false;
+    cfg.enableFireBurn = false;
+    Expect(!cfg.HasEffectFor(TransitionType::Open) && !cfg.HasEffectFor(TransitionType::Close),
+           "Zero primary effects checked: HasEffectFor returns false for Open/Close");
+
+    // 5b. Persistent settings.ini round-trip save & load
+    {
+        auto tmpIni = std::filesystem::temp_directory_path() / L"winvfx_test_settings.ini";
+        std::error_code ec;
+        std::filesystem::remove(tmpIni, ec);
+
+        AppConfig saved{};
+        saved.durationSec = 2.75f;
+        saved.genieForMinRestore = true;
+        saved.enableGenie = false;
+        saved.enableGlassShatter = true;
+        saved.enablePortalWormhole = true;
+        saved.enableFireBurn = true;
+        saved.fire.burnFromTop = false;
+        saved.fire.emberMotion = EmberMotion::PullToAnchor;
+        saved.fire.burnArea = 1.65f;
+        saved.fire.flameWidth = 0.75f;
+        saved.fire.emberDensity = 1.50f;
+        saved.fire.heatShimmer = 1.40f;
+        saved.shatter.shardCount = 210.0f;
+        saved.portal.twist = 1.85f;
+        saved.morph.overshoot = 0.032f;
+
+        bool saveOk = ConfigStore::Save(saved, tmpIni);
+        AppConfig loaded{};
+        bool loadOk = ConfigStore::Load(loaded, tmpIni);
+        std::filesystem::remove(tmpIni, ec);
+
+        bool match = saveOk && loadOk &&
+                     std::fabs(loaded.durationSec - 2.75f) < 1e-3f &&
+                     loaded.genieForMinRestore == true &&
+                     loaded.enableGenie == false &&
+                     loaded.enableGlassShatter == true &&
+                     loaded.enablePortalWormhole == true &&
+                     loaded.enableFireBurn == true &&
+                     loaded.fire.burnFromTop == false &&
+                     loaded.fire.emberMotion == EmberMotion::PullToAnchor &&
+                     std::fabs(loaded.fire.burnArea - 1.65f) < 1e-3f &&
+                     std::fabs(loaded.fire.flameWidth - 0.75f) < 1e-3f &&
+                     std::fabs(loaded.fire.emberDensity - 1.50f) < 1e-3f &&
+                     std::fabs(loaded.fire.heatShimmer - 1.40f) < 1e-3f &&
+                     std::fabs(loaded.shatter.shardCount - 210.0f) < 1e-2f &&
+                     std::fabs(loaded.portal.twist - 1.85f) < 1e-3f &&
+                     std::fabs(loaded.morph.overshoot - 0.032f) < 1e-4f;
+        Expect(match, "ConfigStore Save/Load round-trips all general, multi-effect, and per-effect settings");
+    }
+
+    // 6. Glass Shatter 3D perspective exact screen-plane lock check (z = 0 => exact 1:1 pixel match)
     constexpr float camZ = 1400.0f;
     float perspAtZero = camZ / (camZ + 0.0f);
-    Expect(std::fabs(perspAtZero - 1.0f) < 1e-6f, "Voxel perspective factor at z=0 is exact 1.0");
+    Expect(std::fabs(perspAtZero - 1.0f) < 1e-6f, "3D perspective factor at z=0 is exact 1.0");
 
-    // 7. Live D3D11 + HLSL compilation test for ALL 3 shaders (genie, voxel_teleport, elastic_morph)
+    // 7. Live D3D11 + HLSL compilation test for ALL 5 shaders (genie, glass_shatter, portal_wormhole, fire_burn, elastic_morph)
     D3DContext d3d;
     Expect(d3d.Init(), "D3D11 hardware device init");
     if (d3d.Device()) {
@@ -103,7 +190,7 @@ int main() {
         if (!reloadOk) {
             std::printf("       Shader error: %s\n", err.c_str());
         }
-        Expect(initOk && reloadOk, "All 3 HLSL shaders (genie, voxel_teleport, elastic_morph) compile & create D3D11 pipelines");
+        Expect(initOk && reloadOk, "All 5 HLSL shaders (genie, glass_shatter, portal_wormhole, fire_burn, elastic_morph) compile & create D3D11 pipelines");
     }
 
     // 8. Verify WinVfxHook64.dll exports & install/uninstall

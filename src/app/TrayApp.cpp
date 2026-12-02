@@ -1,5 +1,7 @@
 #include "app/TrayApp.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace winvfx {
@@ -10,17 +12,8 @@ constexpr UINT kWmTrayIcon = WM_APP + 10;
 constexpr int kHotkeyRestoreId = 1;
 
 enum MenuId : UINT {
-    IDM_ENABLE = 1001,
-    IDM_PRESET_HYBRID,
-    IDM_PRESET_GENIE,
-    IDM_PRESET_VOXEL,
-    IDM_SPEED_SNAPPY,
-    IDM_SPEED_NORMAL,
-    IDM_SPEED_CINEMATIC,
-    IDM_VOXEL_CHUNKY,
-    IDM_VOXEL_BALANCED,
-    IDM_VOXEL_FINE,
-    IDM_PAUSE_FULLSCREEN,
+    IDM_SETTINGS = 1001,
+    IDM_ENABLE,
     IDM_RELOAD_SHADERS,
     IDM_RESTORE_ALL,
     IDM_EXIT
@@ -28,14 +21,27 @@ enum MenuId : UINT {
 } // namespace
 
 TrayApp::TrayApp(AppConfig& config, TrayCallbacks callbacks)
-    : config_(config), cb_(std::move(callbacks)) {}
+    : config_(config), cb_(std::move(callbacks)) {
+    SettingsCallbacks scb{};
+    scb.onConfigChanged = [this]() {
+        UpdateTooltip();
+        if (cb_.onConfigChanged) cb_.onConfigChanged();
+    };
+    scb.onReloadShaders = [this]() {
+        if (cb_.onReloadShaders) cb_.onReloadShaders();
+    };
+    scb.onRestoreAll = [this]() {
+        if (cb_.onRestoreAll) cb_.onRestoreAll();
+    };
+    settings_ = std::make_unique<SettingsDialog>(config_, std::move(scb));
+}
 
 TrayApp::~TrayApp() {
     Shutdown();
 }
 
 HICON TrayApp::CreateAppIcon() {
-    // Programmatic 32x32 crisp cyan-blue voxel diamond icon (no external .ico asset required)
+    // Programmatic 32x32 crisp cyan-to-violet crystalline sparkle/prism icon
     constexpr int W = 32, H = 32;
     BITMAPV5HEADER bi{};
     bi.bV5Size = sizeof(bi);
@@ -58,14 +64,18 @@ HICON TrayApp::CreateAppIcon() {
     uint32_t* px = static_cast<uint32_t*>(bits);
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
-            float dx = (x - 15.5f) / 14.0f;
-            float dy = (y - 15.5f) / 14.0f;
-            float manhattan = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+            float dx = (x - 15.5f) / 14.5f;
+            float dy = (y - 15.5f) / 14.5f;
+            float ax = dx < 0 ? -dx : dx;
+            float ay = dy < 0 ? -dy : dy;
+            // 4-point star prism silhouette (super-ellipse p=0.72) + inner highlight
+            float star = powf(ax, 0.72f) + powf(ay, 0.72f);
             uint32_t col = 0x00000000;
-            if (manhattan <= 1.0f) {
-                bool gridLine = (x % 8 == 0) || (y % 8 == 0);
-                uint8_t r = gridLine ? 190 : static_cast<uint8_t>(35 + (1.0f - manhattan) * 60);
-                uint8_t g = gridLine ? 245 : static_cast<uint8_t>(165 + (1.0f - manhattan) * 75);
+            if (star <= 1.0f) {
+                float core = 1.0f - star;
+                float t = std::clamp((dx + dy) * 0.35f + 0.5f, 0.0f, 1.0f);
+                uint8_t r = static_cast<uint8_t>(std::clamp(45.0f + t * 135.0f + core * 70.0f, 0.0f, 255.0f));
+                uint8_t g = static_cast<uint8_t>(std::clamp(225.0f - t * 90.0f + core * 30.0f, 0.0f, 255.0f));
                 uint8_t b = 255;
                 col = (0xFFu << 24) | (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | b;
             }
@@ -130,11 +140,23 @@ bool TrayApp::Init() {
 }
 
 void TrayApp::UpdateTooltip() {
-    const wchar_t* mode = L"Hybrid";
-    if (config_.preset == EffectPreset::GenieAll) mode = L"Genie";
-    else if (config_.preset == EffectPreset::VoxelTeleportAll) mode = L"Voxel Teleport";
+    auto enabledEffects = config_.EnabledPrimaryEffects();
+    wchar_t modeBuf[64]{};
+    if (enabledEffects.empty()) {
+        wcscpy_s(modeBuf, L"No effects");
+    } else if (enabledEffects.size() == 1) {
+        switch (enabledEffects[0]) {
+        case EffectKind::GlassShatter:   wcscpy_s(modeBuf, L"Glass Shatter"); break;
+        case EffectKind::PortalWormhole: wcscpy_s(modeBuf, L"Portal / Wormhole"); break;
+        case EffectKind::FireBurn:       wcscpy_s(modeBuf, L"Fire / Burn"); break;
+        case EffectKind::Genie:
+        default:                         wcscpy_s(modeBuf, L"Mac / Genie"); break;
+        }
+    } else {
+        swprintf_s(modeBuf, L"Random (%zu effects)", enabledEffects.size());
+    }
 
-    swprintf_s(nid_.szTip, L"WinVfx (%ls | %ls)", config_.enabled ? L"Active" : L"Paused", mode);
+    swprintf_s(nid_.szTip, L"WinVfx (%ls | %ls)", config_.enabled ? L"Active" : L"Paused", modeBuf);
     if (trayAdded_) {
         Shell_NotifyIconW(NIM_MODIFY, &nid_);
     }
@@ -150,35 +172,21 @@ void TrayApp::ShowBalloon(const wchar_t* title, const wchar_t* text) {
     Shell_NotifyIconW(NIM_MODIFY, &b);
 }
 
+void TrayApp::OpenSettings() {
+    if (settings_) {
+        settings_->Show(icon_);
+    }
+}
+
 void TrayApp::ShowContextMenu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
+    AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"Settings...");
+    SetMenuDefaultItem(menu, IDM_SETTINGS, FALSE);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
     AppendMenuW(menu, MF_STRING | (config_.enabled ? MF_CHECKED : 0), IDM_ENABLE, L"Enable WinVfx Transitions");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-
-    AppendMenuW(menu, MF_STRING | (config_.preset == EffectPreset::Hybrid ? MF_CHECKED : 0),
-                IDM_PRESET_HYBRID, L"Effect: Hybrid (Genie Min/Restore + Voxel Open/Close)");
-    AppendMenuW(menu, MF_STRING | (config_.preset == EffectPreset::GenieAll ? MF_CHECKED : 0),
-                IDM_PRESET_GENIE, L"Effect: Genie (Plastic Sheet)");
-    AppendMenuW(menu, MF_STRING | (config_.preset == EffectPreset::VoxelTeleportAll ? MF_CHECKED : 0),
-                IDM_PRESET_VOXEL, L"Effect: Voxel Teleport (3D Chunks)");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-
-    HMENU speedMenu = CreatePopupMenu();
-    AppendMenuW(speedMenu, MF_STRING | (config_.durationSec < 0.31f ? MF_CHECKED : 0), IDM_SPEED_SNAPPY, L"Snappy (280 ms)");
-    AppendMenuW(speedMenu, MF_STRING | (config_.durationSec >= 0.31f && config_.durationSec < 0.45f ? MF_CHECKED : 0), IDM_SPEED_NORMAL, L"Normal (360 ms)");
-    AppendMenuW(speedMenu, MF_STRING | (config_.durationSec >= 0.45f ? MF_CHECKED : 0), IDM_SPEED_CINEMATIC, L"Cinematic (550 ms)");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(speedMenu), L"Transition Speed");
-
-    HMENU voxelMenu = CreatePopupMenu();
-    AppendMenuW(voxelMenu, MF_STRING | (config_.voxelCols == 24 ? MF_CHECKED : 0), IDM_VOXEL_CHUNKY, L"Chunky (24x16)");
-    AppendMenuW(voxelMenu, MF_STRING | (config_.voxelCols == 32 ? MF_CHECKED : 0), IDM_VOXEL_BALANCED, L"Balanced (32x20)");
-    AppendMenuW(voxelMenu, MF_STRING | (config_.voxelCols == 48 ? MF_CHECKED : 0), IDM_VOXEL_FINE, L"Fine (48x30)");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(voxelMenu), L"Voxel Grid Density");
-
-    AppendMenuW(menu, MF_STRING | (config_.pauseOnFullscreen ? MF_CHECKED : 0),
-                IDM_PAUSE_FULLSCREEN, L"Auto-Pause in Fullscreen Games");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING, IDM_RELOAD_SHADERS, L"Reload HLSL Shaders");
@@ -224,7 +232,9 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     switch (msg) {
     case kWmTrayIcon:
-        if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU || LOWORD(lp) == WM_LBUTTONUP) {
+        if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == WM_LBUTTONDBLCLK) {
+            OpenSettings();
+        } else if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) {
             ShowContextMenu();
         }
         return 0;
@@ -254,47 +264,15 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_COMMAND:
         switch (LOWORD(wp)) {
+        case IDM_SETTINGS:
+            OpenSettings();
+            break;
         case IDM_ENABLE:
             config_.enabled = !config_.enabled;
             if (!config_.enabled && cb_.onRestoreAll) cb_.onRestoreAll();
             UpdateTooltip();
+            if (settings_) settings_->RefreshFromConfig();
             if (cb_.onConfigChanged) cb_.onConfigChanged();
-            break;
-        case IDM_PRESET_HYBRID:
-            config_.preset = EffectPreset::Hybrid;
-            UpdateTooltip();
-            if (cb_.onConfigChanged) cb_.onConfigChanged();
-            break;
-        case IDM_PRESET_GENIE:
-            config_.preset = EffectPreset::GenieAll;
-            UpdateTooltip();
-            if (cb_.onConfigChanged) cb_.onConfigChanged();
-            break;
-        case IDM_PRESET_VOXEL:
-            config_.preset = EffectPreset::VoxelTeleportAll;
-            UpdateTooltip();
-            if (cb_.onConfigChanged) cb_.onConfigChanged();
-            break;
-        case IDM_SPEED_SNAPPY:
-            config_.durationSec = 0.28f;
-            break;
-        case IDM_SPEED_NORMAL:
-            config_.durationSec = 0.36f;
-            break;
-        case IDM_SPEED_CINEMATIC:
-            config_.durationSec = 0.55f;
-            break;
-        case IDM_VOXEL_CHUNKY:
-            config_.voxelCols = 24; config_.voxelRows = 16;
-            break;
-        case IDM_VOXEL_BALANCED:
-            config_.voxelCols = 32; config_.voxelRows = 20;
-            break;
-        case IDM_VOXEL_FINE:
-            config_.voxelCols = 48; config_.voxelRows = 30;
-            break;
-        case IDM_PAUSE_FULLSCREEN:
-            config_.pauseOnFullscreen = !config_.pauseOnFullscreen;
             break;
         case IDM_RELOAD_SHADERS:
             if (cb_.onReloadShaders) cb_.onReloadShaders();
@@ -315,6 +293,9 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void TrayApp::Shutdown() {
+    if (settings_) {
+        settings_->Close();
+    }
     if (hwnd_ && shellHookRegistered_) {
         DeregisterShellHookWindow(hwnd_);
         shellHookRegistered_ = false;

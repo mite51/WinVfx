@@ -3,7 +3,9 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <cstdint>
+#include <random>
 #include <string>
+#include <vector>
 
 namespace winvfx {
 
@@ -45,14 +47,54 @@ enum class TransitionType {
 
 enum class EffectKind {
     Genie,          // macOS-style curved plastic sheet warp
-    VoxelTeleport,  // 3D textured voxel chunks flying out of / into icon
-    ElasticMorph    // Dual-texture spring morph (ideal for Maximize/Unmaximize)
+    GlassShatter,   // 3D Voronoi crystalline glass shard fracture
+    PortalWormhole, // Gravitational event-horizon vortex swirl
+    FireBurn,       // Procedural FBM ember & flame dissolve
+    ElasticMorph    // Dual-texture 9-slice spring morph (Maximize/Unmaximize)
 };
 
 enum class EffectPreset {
-    GenieAll,         // Genie for Open/Close/Min/Restore, ElasticMorph for Max/Unmax
-    VoxelTeleportAll, // Voxel Teleport for Open/Close/Min/Restore, ElasticMorph for Max/Unmax
-    Hybrid            // Genie for Minimize/Restore, Voxel Teleport for Open/Close, ElasticMorph for Max/Unmax
+    MacGenie,       // Classic macOS Genie for Open/Close/Min/Restore
+    GlassShatter,   // 3D Voronoi Glass Shatter
+    PortalWormhole, // Gravitational Portal / Wormhole
+    FireBurn        // Procedural Fire / Ember Burn
+};
+
+struct GenieSettings {
+    float pinchPhase = 0.55f;   // 0.30..0.85
+    float sheen = 0.12f;        // 0.00..0.35
+};
+
+struct GlassShatterSettings {
+    float shardCount = 135.0f;  // 40..260 target Voronoi shards
+    float spread = 1.0f;        // 0.40..2.00 explosion/gravity multiplier
+};
+
+struct PortalSettings {
+    float twist = 1.0f;         // 0.40..2.20 swirl rotation strength
+    float ringGlow = 1.0f;      // 0.00..2.00 horizon plasma glow
+};
+
+enum class EmberMotion : int {
+    RisingUpdraft = 0, // Classic upward rising embers with gentle heat sway
+    SwirlingWind  = 1, // Turbulent diagonal wind gusts & vortex curls
+    FallingAsh    = 2, // Gravity-pulled falling cinders with flutter
+    PullToAnchor  = 3, // Embers stream toward the Genie taskbar/launch anchor
+    GlowingCoals  = 4  // Stationary twinkling coals fading where burned
+};
+
+struct FireBurnSettings {
+    bool  burnFromTop = true;   // true = burn top-down on Close/Minimize
+    EmberMotion emberMotion = EmberMotion::RisingUpdraft;
+    float burnArea = 1.0f;      // 0.25..2.20 Short <-> Tall burn frontier zone
+    float flameWidth = 1.0f;    // 0.40..1.80 fire band width scale
+    float emberDensity = 1.0f;  // 0.00..2.00 rising spark density
+    float heatShimmer = 1.0f;   // 0.00..2.00 heat ripple intensity
+};
+
+struct ElasticMorphSettings {
+    float durationScale = 0.70f; // 0.35..1.50 relative to base durationSec
+    float overshoot = 0.012f;    // 0.000..0.045 spring bounce
 };
 
 struct AppConfig {
@@ -64,28 +106,69 @@ struct AppConfig {
     bool animateRestore = true;
     bool animateMaximize = true;
 
-    EffectPreset preset = EffectPreset::Hybrid;
-    float durationSec = 0.36f;        // Snappy everyday default (360ms)
-    int voxelCols = 32;
-    int voxelRows = 20;
-    float voxelSwirl = 1.0f;
+    // Multiple primary effects can be enabled simultaneously (randomly picked per transition)
+    bool enableGenie = true;
+    bool enableGlassShatter = false;
+    bool enablePortalWormhole = false;
+    bool enableFireBurn = false;
 
-    EffectKind EffectFor(TransitionType type) const {
+    bool genieForMinRestore = false;  // Optional hybrid mode: keep Genie for Minimize/Restore
+    float durationSec = 0.40f;        // Balanced default (400ms), supports 0.10s .. 4.00s
+
+    GenieSettings genie{};
+    GlassShatterSettings shatter{};
+    PortalSettings portal{};
+    FireBurnSettings fire{};
+    ElasticMorphSettings morph{};
+
+    std::vector<EffectKind> EnabledPrimaryEffects() const {
+        std::vector<EffectKind> list;
+        list.reserve(4);
+        if (enableGenie) list.push_back(EffectKind::Genie);
+        if (enableGlassShatter) list.push_back(EffectKind::GlassShatter);
+        if (enablePortalWormhole) list.push_back(EffectKind::PortalWormhole);
+        if (enableFireBurn) list.push_back(EffectKind::FireBurn);
+        return list;
+    }
+
+    bool HasEffectFor(TransitionType type) const {
+        if (type == TransitionType::Maximize || type == TransitionType::Unmaximize) {
+            return animateMaximize;
+        }
+        if (genieForMinRestore && (type == TransitionType::Minimize || type == TransitionType::Restore)) {
+            return true;
+        }
+        return enableGenie || enableGlassShatter || enablePortalWormhole || enableFireBurn;
+    }
+
+    EffectKind EffectFor(TransitionType type, uint32_t* deterministicSeed = nullptr) const {
         if (type == TransitionType::Maximize || type == TransitionType::Unmaximize) {
             return EffectKind::ElasticMorph;
         }
-        switch (preset) {
-        case EffectPreset::GenieAll:
-            return EffectKind::Genie;
-        case EffectPreset::VoxelTeleportAll:
-            return EffectKind::VoxelTeleport;
-        case EffectPreset::Hybrid:
-        default:
-            if (type == TransitionType::Open || type == TransitionType::Close) {
-                return EffectKind::VoxelTeleport;
-            }
+        if (genieForMinRestore && (type == TransitionType::Minimize || type == TransitionType::Restore)) {
             return EffectKind::Genie;
         }
+        auto enabledList = EnabledPrimaryEffects();
+        if (enabledList.empty()) {
+            return EffectKind::Genie;
+        }
+        if (enabledList.size() == 1) {
+            return enabledList[0];
+        }
+        size_t idx = 0;
+        if (deterministicSeed) {
+            uint32_t x = *deterministicSeed;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *deterministicSeed = x;
+            idx = static_cast<size_t>(x) % enabledList.size();
+        } else {
+            thread_local std::mt19937 rng{ std::random_device{}() };
+            std::uniform_int_distribution<size_t> dist(0, enabledList.size() - 1);
+            idx = dist(rng);
+        }
+        return enabledList[idx];
     }
 };
 

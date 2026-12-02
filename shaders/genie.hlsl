@@ -5,6 +5,9 @@ cbuffer GenieParams : register(b0)
     float2 ScreenSize;   // monitor width, height in pixels
     float  Progress;     // 0.0 = full window, 1.0 = sucked into anchor icon
     float  Time;         // elapsed seconds
+    float  PinchPhase;   // 0.30..0.85 funnel pinch timing (default 0.55)
+    float  Sheen;        // 0.00..0.35 specular fold highlight (default 0.12)
+    float2 Pad0;
 };
 
 struct VSIn
@@ -51,9 +54,9 @@ VSOut VSMain(VSIn input)
     float ancB = AnchorRect.w;
 
     // Two-stage Genie progress:
-    // Stage 1 (0.0 -> 0.55): funnel/pinch edges toward the icon
+    // Stage 1 (0.0 -> PinchPhase): funnel/pinch edges toward the icon
     // Stage 2 (0.18 -> 1.0): slide the window smoothly into the icon
-    float pinchP = SmoothStep01(Progress / 0.55);
+    float pinchP = SmoothStep01(Progress / max(0.25, PinchPhase));
     float slideP = SmoothStep01((Progress - 0.18) / 0.82);
 
     float baseY = lerp(winT, winB, v);
@@ -105,7 +108,7 @@ float4 PSMain(VSOut input) : SV_TARGET
 
     // Subtle specular highlight along the curved plastic fold
     float edgeSpec = pow(saturate(1.0 - abs(input.uv.x * 2.0 - 1.0)), 2.5);
-    float sheen = input.bendAmt * edgeSpec * 0.12;
+    float sheen = input.bendAmt * edgeSpec * Sheen;
 
     // Premultiplied alpha output for DirectComposition (DXGI_ALPHA_MODE_PREMULTIPLIED)
     float outA = saturate(col.a) * input.alphaMask;

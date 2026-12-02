@@ -1,3 +1,4 @@
+#include "app/ConfigStore.h"
 #include "app/TransitionOrchestrator.h"
 #include "app/TrayApp.h"
 #include "capture/D3DContext.h"
@@ -150,6 +151,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
 
     winvfx::AppConfig config{};
+    auto settingsPath = winvfx::ConfigStore::DefaultPath();
+    if (winvfx::ConfigStore::Load(config, settingsPath)) {
+        std::printf("[WinVfx] Loaded settings from %ls\n", settingsPath.c_str());
+    }
     winvfx::WindowMasker masker;
     g_maskerForCrashRecovery = &masker;
     SetUnhandledExceptionFilter(UnhandledExceptionRestore);
@@ -233,6 +238,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
     trayCbs.onConfigChanged = [&]() {
         masker.SetGlobalWindowAnimationsSuppressed(config.enabled);
         if (fnHookSetEnabled) fnHookSetEnabled(config.enabled ? TRUE : FALSE);
+        winvfx::ConfigStore::Save(config, settingsPath);
     };
     trayCbs.onReloadShaders = [&]() {
         std::string err;
@@ -313,7 +319,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
 
     tray.ShowBalloon(
         L"WinVfx Active",
-        L"Right-click the tray icon to switch between Genie & Voxel Teleport. Panic restore: Ctrl+Alt+Shift+R.");
+        L"Left-click the tray icon to open Settings (effects, per-effect tuning & slow-motion speed slider). Panic restore: Ctrl+Alt+Shift+R.");
 
     // Main hybrid event/render loop:
     // - 0% GPU & near-0% CPU while idle (blocks in MsgWaitForMultipleObjects up to 250ms for housekeeping)
@@ -326,6 +332,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
             if (msg.message == WM_QUIT) {
                 g_running = false;
                 break;
+            }
+            HWND settingsHwnd = tray.SettingsHwnd();
+            if (settingsHwnd && IsWindowVisible(settingsHwnd) && IsDialogMessageW(settingsHwnd, &msg)) {
+                continue;
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -342,7 +352,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
         if (now - lastHousekeeping >= std::chrono::milliseconds(200)) {
             lastHousekeeping = now;
             orchestrator.CheckPreMaskExpiry();
-            masker.CheckWatchdog();
+            // Scale watchdog maxAge cleanly with slow-motion duration slider (up to 4.0s!)
+            auto watchdogMs = std::chrono::milliseconds(
+                std::max(1800, static_cast<int>(config.durationSec * 1000.0f) + 1200));
+            masker.CheckWatchdog(watchdogMs);
             tracker.Tick();
             frameCache.PruneDeadWindows();
         }
@@ -350,6 +363,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
 
     // Clean teardown: ALWAYS restore/uncloak every window FIRST while hook is still attached,
     // THEN uninstall the hook DLL so no cloaked window is ever left behind!
+    winvfx::ConfigStore::Save(config, settingsPath);
     tracker.Stop();
     orchestrator.CancelAllAndRestore();
     if (fnHookUninstall) {

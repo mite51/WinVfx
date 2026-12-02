@@ -56,6 +56,7 @@ bool WindowFilter::IsExcludedClassName(const std::wstring& cls) {
     static const wchar_t* kExcluded[] = {
         L"WinVfxOverlayClass",
         L"WinVfxTrayClass",
+        L"WinVfxSettingsClass",
         L"Shell_TrayWnd",
         L"Shell_SecondaryTrayWnd",
         L"Progman",
