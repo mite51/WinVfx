@@ -145,23 +145,33 @@ Verified via `vfx_spike.exe` on a dual `2560×1440` desktop:
 
 These are the exact areas worth investigating in the next review session:
 
-### A. Residual Rare Blink on Minimize / Restore (Primary Review Target)
-Although **much** improved after `v0.1.2`, a subtle blink can still occasionally occur on Minimize/Restore. Concrete hypotheses to investigate:
+### A. Residual Rare Blink on Minimize / Restore / Open (Primary Review Target)
+Although **much** improved after `v0.1.2`, a subtle blink still occurs **just before the effect starts**, with a very telling visual signature:
+- **Most apps (e.g., Win11 Notepad)**: an **empty window frame** (border/shadow with empty interior) flashes right before the effect starts.
+- **Steam (`steamwebhelper.exe`)**: an **all-black (`#000000`) client rect** flashes right before the effect starts.
 
-1. **Taskbar-Click Minimize Race Window (`explorer.exe` → `ShowWindowAsync(SW_MINIMIZE)`)**:
-   - Even with `DwmFlush()` inside `OnWindowMinimize(..., syncFlush=true)`, `WM_WINDOWPOSCHANGING(-32000, -32000)` fires inside `SetWindowPos` *after* `win32k` has already toggled `WS_MINIMIZE` and possibly notified DWM of iconic transition state — whereas titlebar Minimize triggers `WM_SYSCOMMAND(SC_MINIMIZE)` *before* `ShowWindow(SW_MINIMIZE)` starts at all!
-   - **Check**: Log in `--console` whether the occasional blink happens on `[PLAY-SYNC] Minimize` vs `[PLAY] Minimize` (did `notifyPreMinimize` get skipped, or did `SendMessageTimeoutW(..., 45ms)` time out, or did `DwmFlush()` align 1 frame late?).
-   - **Possible stronger fix**: Intercept taskbar-button clicks in `WH_MOUSE_LL` (detecting click on `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` matching the foreground window's cached taskbar rect) OR use `DCompositionWaitForCompositorClock` / `ID3D11DeviceContext::Flush()` + `DwmFlush()` (calling `ctx->Flush()` before `DwmFlush()` guarantees the D3D11 command buffer has actually been submitted to the GPU scheduler before waiting on DWM!).
-   - **Check `ctx->Flush()` before `DwmFlush()`!** Currently `RenderFrame(false)` calls `swapChain->Present(0, 0)` + `dcompDevice->Commit()`, then `DwmFlush()`. Adding `DwmFlush()` *twice* or verifying whether `Present(0, 0)` on `FLIP_SEQUENTIAL` was still waiting on the GPU fence when the first `DwmFlush()` returned is a prime suspect for an intermittent 1-frame gap!
-2. **Stale `kPropWasMinimized` vs Unhooked / Elevated / 32-Bit Apps**:
+That exact signature narrows the root cause down to **frame-0 cloaking happening too late or being skipped** (not post-uncloak occlusion repaint):
+
+1. **Borderless / Custom-Chrome Apps Skipped by `CbtHook.cpp` (Explains Steam's All-Black Flash!)**:
+   - `IsEligibleTopLevelWindow()` in `src/hook/CbtHook.cpp` currently requires `(style & (WS_CAPTION | WS_SYSMENU)) == (WS_CAPTION | WS_SYSMENU)` or a hardcoded class allowlist (`ApplicationFrameWindow`, `Chrome_WidgetWin_1`, `MozillaWindowClass`, `CASCADIA_HOSTING_WINDOW_CLASS`, `XamlWindow`).
+   - Steam (`steamwebhelper.exe`, class `SDL_app`) and many modern custom-chrome apps (Discord, Spotify, Electron frameless windows) omit `WS_CAPTION` and are therefore **skipped by `WinVfxHook64.dll`**, falling back to out-of-process `EVENT_SYSTEM_MINIMIZEEND` — where Chromium/CEF briefly displays its black `#000000` un-repainted surface for 1 frame before we mask it!
+   - **Recommended Fix**: Broaden `IsEligibleTopLevelWindow()` in `CbtHook.cpp` (e.g., include `SDL_app`, or accept unowned non-toolwindow non-child windows with `WS_MINIMIZEBOX` or `WS_SYSMENU` or `WS_THICKFRAME`!).
+2. **Empty Non-Client Frame Flash Before Effect Starts (Explains Notepad's Empty Frame!)**:
+   - Two mechanisms cause an empty DWM border/shadow frame right before the effect starts:
+     - **On `Open`**: If `DWMWA_CLOAK = TRUE` is only applied in `WM_SHOWWINDOW` / `WM_WINDOWPOSCHANGING` instead of earlier at `WM_CREATE`, or if `WinVfxHook64.dll` wasn't triggered and it fell back to `[CREATE-PREMASK]` (`LWA_ALPHA = 0`), Windows 11 DWM can draw the rounded non-client border/shadow frame for 1 tick before client content paints (and `LWA_ALPHA = 0` does not always suppress DWM's initial non-client border/shadow on WinUI 3 windows the way `DWMWA_CLOAK = TRUE` does).
+     - **On `Restore`**: Check `--console` to confirm whether Notepad hits `[HOOK-CLOAK] ... Restore` → `[PLAY-CLOAKED] Restore` or falls back to `[PLAY] Restore`. On taskbar-click Restore, `win32k` may send `WM_NCACTIVATE` / `WM_NCPAINT` or commit the non-client frame before `WM_WINDOWPOSCHANGING` fires; also verify `WinVfxHook64.dll`'s `ALL APPLICATION PACKAGES` ACL works for `Microsoft.WindowsNotepad` (and check if `WM_CREATE` cloaking + `DwmFlush()` on `SC_RESTORE` / `WM_WINDOWPOSCHANGING` eliminates the empty frame completely).
+   - **Note on `DWMWA_NCRENDERING_POLICY`**: Disabling DWM non-client rendering (`DWMNCRP_DISABLED`) falls back to classic Win32 frame painting rather than hiding the frame — only `DWMWA_CLOAK = TRUE` applied *before* DWM's first non-client frame commit hides both the border/shadow and the interior cleanly.
+3. **Taskbar-Click Minimize GPU Fence vs `DwmFlush()`**:
+   - On taskbar-click Minimize (`explorer.exe` → `ShowWindowAsync(SW_MINIMIZE)`), verify `ID3D11DeviceContext::Flush()` before `DwmFlush()` (or `DCompositionWaitForCompositorClock`) so D3D11 overlay frame 0 is guaranteed retired on the GPU before `DwmFlush()` returns to the minimizing app.
+4. **Unhooked / Elevated / 32-Bit Apps**:
    - Check `--console` on the blinking app: did it print `[HOOK-CLOAK]` + `[PLAY-CLOAKED] Restore` and `[PLAY-SYNC] Minimize`?
    - If not:
      - **Elevated (Admin) apps** (e.g., Admin PowerShell / Admin VS / Task Manager elevated): UIPI blocks `WH_CALLWNDPROC` and `SetWindowLongPtr`. (Only solvable via signed `uiAccess="true"` manifest or running elevated.)
      - **32-bit (WOW64) apps**: `WinVfxHook64.dll` only hooks 64-bit processes; 32-bit apps need a matching `WinVfxHook32.dll` + tiny 32-bit host helper process.
      - **Apps minimizing via `SW_HIDE` / custom taskbar logic** (Electron/Chromium/WebView2 custom frames) that bypass `WM_SYSCOMMAND(SC_MINIMIZE)`.
-3. **`RenderFrame(false)` + `StepAndRender()` Double-Frame Jump**:
+5. **`RenderFrame(false)` + `StepAndRender()` Double-Frame Jump**:
    - On `OnWindowMinimize(..., syncFlush=true)`: `RenderFrame(false)` draws `progress = 0.0` (exact 1:1 window), then `DwmFlush()` waits up to `16.6 ms`, and then `StepAndRender()` starts advancing `elapsedSec` from `0.0`. Verify `hasPrevFrameTime_` resets cleanly and `EnsureTopmost` runs *before* `DwmFlush()` (it currently does inside `RenderFrame(false)`).
-4. **Restore First-Frame Handoff When `OnHookWindowShown(hwnd, 2)` Arrives *After* `EVENT_SYSTEM_MINIMIZEEND`**:
+6. **Restore First-Frame Handoff When `OnHookWindowShown(hwnd, 2)` Arrives *After* `EVENT_SYSTEM_MINIMIZEEND`**:
    - In `OnWindowRestore`, we added a live `DWMWA_CLOAKED` check (`cloakedVal & DWM_CLOAKED_APP`). However, if `OnWindowRestore` runs *before* `wmHookShow(hwnd, 2)` is dequeued, `pendingRestoreCloaks_` is added *after* `OnWindowRestore` already started `active_`, then immediately pruned on the next `CheckPreMaskExpiry()` (harmless, since `animating == true`). Still worth auditing for any rapid double-click minimize/restore interruption edge case!
 
 ### B. Other Planned Improvements (Not Yet Implemented)
