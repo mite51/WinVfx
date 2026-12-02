@@ -61,7 +61,7 @@ public:
                                 bool isMaximizing, const std::wstring& title, const std::wstring& procName);
     void OnPreMaximizeIntent(HWND hwnd);
     void OnWindowCreatedPreMask(HWND hwnd);
-    void OnHookWindowShown(HWND hwnd);
+    void OnHookWindowShown(HWND hwnd, bool isRestore);
 
     // Expire any pre-masked created windows that never ended up showing
     void CheckPreMaskExpiry();

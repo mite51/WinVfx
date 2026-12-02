@@ -27,24 +27,58 @@ FnHookUninstall g_hookUninstallForCrash = nullptr;
 std::atomic<bool> g_running{ true };
 
 LONG WINAPI UnhandledExceptionRestore(EXCEPTION_POINTERS*) {
-    if (g_hookUninstallForCrash) {
-        g_hookUninstallForCrash();
-    }
+    // Restore/uncloak windows FIRST while WinVfxHook64.dll is still attached to process wmSetCloak!
     if (g_maskerForCrashRecovery) {
         g_maskerForCrashRecovery->RestoreAll();
+    }
+    if (g_hookUninstallForCrash) {
+        g_hookUninstallForCrash();
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 BOOL WINAPI ConsoleCtrlHandler(DWORD) {
-    if (g_hookUninstallForCrash) {
-        g_hookUninstallForCrash();
-    }
     if (g_maskerForCrashRecovery) {
         g_maskerForCrashRecovery->RestoreAll();
     }
+    if (g_hookUninstallForCrash) {
+        g_hookUninstallForCrash();
+    }
     g_running = false;
     return TRUE;
+}
+
+int RunEmergencyRestoreAll() {
+    // One-shot rescue utility: unmasks any desktop window left stuck at LWA_ALPHA=0,
+    // restores global SPI_SETANIMATION, and broadcasts WinVfx_SetCloak(0).
+    UINT wmSetCloak = RegisterWindowMessageW(L"WinVfx_SetCloak");
+    if (wmSetCloak != 0) {
+        DWORD_PTR res = 0;
+        SendMessageTimeoutW(HWND_BROADCAST, wmSetCloak, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 50, &res);
+    }
+
+    EnumWindows([](HWND hwnd, LPARAM) -> BOOL {
+        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if (ex & WS_EX_LAYERED) {
+            BYTE alpha = 255;
+            DWORD flags = 0;
+            if (GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0) {
+                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+                SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+            }
+        }
+        BOOL disable = FALSE;
+        DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable, sizeof(disable));
+        return TRUE;
+    }, 0);
+
+    ANIMATIONINFO ai{ sizeof(ai) };
+    ai.iMinAnimate = 1;
+    SystemParametersInfoW(SPI_SETANIMATION, sizeof(ai), &ai, 0);
+    return 0;
 }
 
 std::filesystem::path GetExeDir() {
@@ -62,6 +96,11 @@ std::filesystem::path FindShaderDir() {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
+    // Emergency one-shot recovery mode: WinVfx.exe --restore-all
+    if (cmdLine && wcsstr(cmdLine, L"--restore-all") != nullptr) {
+        return RunEmergencyRestoreAll();
+    }
+
     // Enforce single instance so two VFX overlays never fight
     HANDLE singleInstanceMutex = CreateMutexW(nullptr, TRUE, L"Local\\WinVfxSingleInstanceMutex");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -181,9 +220,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
     trayCbs.onShellWindowCreated = [&](HWND h) {
         tracker.OnShellWindowCreated(h);
     };
-    trayCbs.onHookWindowShown = [&](HWND h) {
-        orchestrator.OnHookWindowShown(h);
-        tracker.OnHookWindowShown(h);
+    trayCbs.onHookWindowShown = [&](HWND h, bool isRestore) {
+        orchestrator.OnHookWindowShown(h, isRestore);
+        if (!isRestore) {
+            tracker.OnHookWindowShown(h);
+        }
     };
     trayCbs.onExit = [&]() {
         g_running = false;
@@ -251,7 +292,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
         }
     }
 
-    // Clean teardown: ALWAYS uninstall hook & restore every window & DWM attribute!
+    // Clean teardown: ALWAYS restore/uncloak every window FIRST while hook is still attached,
+    // THEN uninstall the hook DLL so no cloaked window is ever left behind!
+    tracker.Stop();
+    orchestrator.CancelAllAndRestore();
     if (fnHookUninstall) {
         fnHookUninstall();
         g_hookUninstallForCrash = nullptr;
@@ -260,8 +304,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
         FreeLibrary(hookDll);
         hookDll = nullptr;
     }
-    tracker.Stop();
-    orchestrator.CancelAllAndRestore();
     frameCache.StopAll();
     taskbar.Stop();
     tray.Shutdown();

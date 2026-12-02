@@ -63,17 +63,18 @@ void TransitionOrchestrator::OnWindowForeground(HWND hwnd) {
     frameCache_.EnsureSession(hwnd, true);
 }
 
-void TransitionOrchestrator::OnHookWindowShown(HWND hwnd) {
+void TransitionOrchestrator::OnHookWindowShown(HWND hwnd, bool isRestore) {
     if (!hwnd || !IsWindow(hwnd)) return;
     masker_.RegisterHookCloaked(hwnd);
-    if (ShouldSkipVfx() || !config_.animateOpen) {
+    bool wantAnim = isRestore ? config_.animateRestore : config_.animateOpen;
+    if (ShouldSkipVfx() || !wantAnim) {
         masker_.UnmaskWindow(hwnd);
         return;
     }
     std::wstring proc = WindowFilter::GetWindowProcessName(hwnd);
     std::wstring cls = WindowFilter::GetWindowClassName(hwnd);
-    std::printf("[HOOK-CLOAK] hwnd=0x%p (%ls / %ls) sync-cloaked before frame 0!\n",
-                hwnd, proc.c_str(), cls.c_str());
+    std::printf("[HOOK-CLOAK] hwnd=0x%p (%ls / %ls) sync-cloaked before %s frame 0!\n",
+                hwnd, proc.c_str(), cls.c_str(), isRestore ? "Restore" : "Open");
 }
 
 void TransitionOrchestrator::OnWindowCreatedPreMask(HWND hwnd) {
@@ -340,8 +341,9 @@ void TransitionOrchestrator::OnWindowClose(HWND hwnd, const RECT& lastRect,
     CachedSnapshot snap = frameCache_.GetSnapshot(hwnd);
     bool hiddenAlive = IsWindow(hwnd) && !IsWindowVisible(hwnd);
     if (hiddenAlive) {
-        // Hide-to-tray app (like Steam/Discord): keep snapshot & pre-mask while hidden so
-        // re-opening from tray plays zero-blink!
+        // Hide-to-tray app (like Steam/Discord): keep GPU snapshot cached for fast re-open.
+        // Do NOT leave hidden windows persistently masked with LWA_ALPHA=0 (WinVfxHook64.dll
+        // cloaks synchronously on WM_SHOWWINDOW(TRUE) when it re-opens!).
         frameCache_.PauseSessionKeepSnapshot(hwnd);
     } else {
         frameCache_.EvictWindow(hwnd);
@@ -350,9 +352,6 @@ void TransitionOrchestrator::OnWindowClose(HWND hwnd, const RECT& lastRect,
 
     float prevP = 0.0f;
     bool hadPrev = FindAndCancelExisting(hwnd, &prevP);
-    if (hiddenAlive && !ShouldSkipVfx() && config_.animateOpen) {
-        masker_.MaskWindow(hwnd, 0);
-    }
     if (ShouldSkipVfx() || !config_.animateClose) return;
     if (!snap.IsValid()) {
         std::printf("[SKIP] Close hwnd=0x%p (%ls): no cached snapshot\n", hwnd, procName.c_str());
@@ -393,11 +392,9 @@ void TransitionOrchestrator::OnWindowMinimize(HWND hwnd, const RECT& lastRect,
         return;
     }
 
-    // PRE-MASK while minimized so when the user later clicks Restore, the real window starts
-    // at LWA_ALPHA = 0 from microsecond 0 — completely eliminating the 1-frame Restore blink!
-    if (config_.animateRestore) {
-        masker_.MaskWindow(hwnd, 0);
-    }
+    // IMPORTANT SAFETY INVARIANT: Never leave minimized windows persistently masked with LWA_ALPHA=0!
+    // WinVfxHook64.dll synchronously cloaks the window via DWMWA_CLOAK right at Restore time, so even
+    // force-terminating WinVfx.exe while windows are minimized can never leave any window invisible!
 
     ActiveTransition tr{};
     tr.hwnd = hwnd;
@@ -442,8 +439,10 @@ void TransitionOrchestrator::OnWindowRestore(HWND hwnd, const RECT& targetRect,
         return;
     }
 
-    // Ensure masked (if pre-masked on Minimize, this is already alpha=0 with zero raw-window flash!)
-    if (!masker_.MaskWindow(hwnd, 0)) {
+    // If WinVfxHook64.dll already cloaked this window synchronously on Restore, keep it cloaked
+    // without touching WS_EX_LAYERED; otherwise fall back to transient LWA_ALPHA=0 masking!
+    bool hookCloaked = masker_.IsHookCloaked(hwnd);
+    if (!hookCloaked && !masker_.MaskWindow(hwnd, 0)) {
         std::printf("[SKIP] Restore hwnd=0x%p (%ls): mask failed\n", hwnd, procName.c_str());
         frameCache_.EnsureSession(hwnd, true);
         return;
@@ -464,7 +463,9 @@ void TransitionOrchestrator::OnWindowRestore(HWND hwnd, const RECT& targetRect,
     tr.direction = -1.0f;
     tr.masksRealWindow = true;
 
-    std::printf("[PLAY] Restore hwnd=0x%p (%ls) tex=%ux%u\n", hwnd, procName.c_str(), tr.primaryTex.width, tr.primaryTex.height);
+    std::printf("[PLAY%s] Restore hwnd=0x%p (%ls) tex=%ux%u\n",
+                hookCloaked ? "-CLOAKED" : "", hwnd, procName.c_str(),
+                tr.primaryTex.width, tr.primaryTex.height);
     active_.push_back(std::move(tr));
     hasPrevFrameTime_ = false;
     RenderFrame(false);

@@ -4,6 +4,15 @@ All notable changes to **WinVfx** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.1] - 2026-12-02
+
+### Fixed
+- **Minimized Windows Getting Stuck Invisible After Stopping WinVfx**:
+  - Removed persistent `LWA_ALPHA = 0` pre-masking on minimized and hidden-to-tray windows so idle/minimized windows remain 100% untouched even if `WinVfx.exe` is force-terminated (`Stop-Process` / `taskkill`).
+  - Added synchronous in-process `DWMWA_CLOAK = TRUE` on Restore (`SC_RESTORE` and leaving iconic coordinates in `WM_WINDOWPOSCHANGING`) inside `WinVfxHook64.dll` so Restore stays zero-blink without ever leaving minimized windows masked.
+  - Fixed shutdown and crash/console-ctrl teardown order to restore/uncloak all windows *before* uninstalling `WinVfxHook64.dll`, and added `SWP_FRAMECHANGED` on `GWL_EXSTYLE` restoration.
+  - Added `WinVfx.exe --restore-all` one-shot CLI recovery mode to immediately unmask any stuck window and restore global window animation settings.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

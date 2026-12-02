@@ -156,9 +156,21 @@ LRESULT CALLBACK CallWndProcHook(int nCode, WPARAM wp, LPARAM lp) {
             return CallNextHookEx(nullptr, nCode, wp, lp);
         }
 
-        // 3. Synchronously cloak genuine top-level app windows right as WM_SHOWWINDOW(TRUE) OR
-        // WM_WINDOWPOSCHANGING(SWP_SHOWWINDOW) fires — BEFORE DWM ever composites frame 0!
-        if (cwp->message == WM_SHOWWINDOW) {
+        // 3. Synchronously cloak genuine top-level app windows right as they become visible:
+        //    (a) Initial Open / Re-open from hide-to-tray (WM_SHOWWINDOW / SWP_SHOWWINDOW)
+        //    (b) Un-minimize / Restore (SC_RESTORE or leaving iconic coordinates in WM_WINDOWPOSCHANGING)
+        //    Because we cloak ONLY at the moment of Open/Restore (never leaving minimized windows
+        //    masked while idle), even force-killing WinVfx.exe can never leave a minimized window stuck!
+        if (cwp->message == WM_SYSCOMMAND && ((cwp->wParam & 0xFFF0) == SC_RESTORE)) {
+            if (IsIconic(hwnd) && IsEligibleTopLevelWindow(hwnd)) {
+                SuppressTransitionsInProcess(hwnd);
+                if (SetCloakInProcess(hwnd, true)) {
+                    SetPropW(hwnd, kPropCloaked, reinterpret_cast<HANDLE>(1));
+                    // lParam = 2 signals Restore (lParam = 1 signals Open)
+                    PostMessageW(g_shared.hostHwnd, g_shared.wmHookShow, reinterpret_cast<WPARAM>(hwnd), 2);
+                }
+            }
+        } else if (cwp->message == WM_SHOWWINDOW) {
             if (cwp->wParam == TRUE && cwp->lParam == 0) {
                 if (GetPropW(hwnd, kPropOpenedOnce) == nullptr && IsEligibleTopLevelWindow(hwnd)) {
                     SuppressTransitionsInProcess(hwnd);
@@ -182,6 +194,16 @@ LRESULT CALLBACK CallWndProcHook(int nCode, WPARAM wp, LPARAM lp) {
                         SetPropW(hwnd, kPropCloaked, reinterpret_cast<HANDLE>(1));
                         SetPropW(hwnd, kPropOpenedOnce, reinterpret_cast<HANDLE>(1));
                         PostMessageW(g_shared.hostHwnd, g_shared.wmHookShow, reinterpret_cast<WPARAM>(hwnd), 1);
+                    }
+                }
+            } else if (IsIconic(hwnd) && !(pos->flags & SWP_HIDEWINDOW) &&
+                       !(pos->flags & SWP_NOMOVE) && pos->x > -10000 && pos->y > -10000) {
+                // Iconic window being restored via taskbar/Alt-Tab/ShowWindow(SW_RESTORE)
+                if (GetPropW(hwnd, kPropCloaked) == nullptr && IsEligibleTopLevelWindow(hwnd)) {
+                    SuppressTransitionsInProcess(hwnd);
+                    if (SetCloakInProcess(hwnd, true)) {
+                        SetPropW(hwnd, kPropCloaked, reinterpret_cast<HANDLE>(1));
+                        PostMessageW(g_shared.hostHwnd, g_shared.wmHookShow, reinterpret_cast<WPARAM>(hwnd), 2);
                     }
                 }
             }
@@ -226,9 +248,14 @@ WINVFX_HOOK_API BOOL WINAPI WinVfxHook_Install(HWND hostHwnd, UINT wmHookShow, U
 WINVFX_HOOK_API void WINAPI WinVfxHook_Uninstall() {
     InterlockedExchange(&g_shared.enabled, 0);
     if (g_shared.callWndHook) {
+        // FIRST broadcast uncloak WHILE the hook is still attached so every cloaked window uncloaks!
+        if (g_shared.wmSetCloak != 0) {
+            DWORD_PTR res = 0;
+            SendMessageTimeoutW(HWND_BROADCAST, g_shared.wmSetCloak, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 50, &res);
+        }
         UnhookWindowsHookEx(g_shared.callWndHook);
         g_shared.callWndHook = nullptr;
-        // Nudge desktop windows with a no-op message so they auto-uncloak & unload the DLL promptly
+        // THEN nudge desktop windows with a no-op message so they unload the DLL promptly
         SendNotifyMessageW(HWND_BROADCAST, WM_NULL, 0, 0);
     }
     g_shared.hostHwnd = nullptr;
@@ -237,7 +264,8 @@ WINVFX_HOOK_API void WINAPI WinVfxHook_Uninstall() {
 
 WINVFX_HOOK_API void WINAPI WinVfxHook_SetEnabled(BOOL enabled) {
     InterlockedExchange(&g_shared.enabled, enabled ? 1 : 0);
-    if (!enabled) {
-        SendNotifyMessageW(HWND_BROADCAST, WM_NULL, 0, 0);
+    if (!enabled && g_shared.wmSetCloak != 0) {
+        DWORD_PTR res = 0;
+        SendMessageTimeoutW(HWND_BROADCAST, g_shared.wmSetCloak, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 50, &res);
     }
 }
