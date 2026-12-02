@@ -87,10 +87,14 @@ void WindowMasker::ApplyRestoreUnlocked(HWND hwnd, const MaskState& st) {
     } else {
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, st.originalExStyle);
-        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        if (IsWindowVisible(hwnd)) {
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
     }
-    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+    if (IsWindowVisible(hwnd)) {
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+    }
 }
 
 void WindowMasker::RegisterHookCloaked(HWND hwnd) {

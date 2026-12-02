@@ -55,7 +55,8 @@ public:
     void OnWindowForeground(HWND hwnd);
     void OnWindowOpen(HWND hwnd, const RECT& rect, const std::wstring& title, const std::wstring& procName);
     void OnWindowClose(HWND hwnd, const RECT& lastRect, const std::wstring& title, const std::wstring& procName);
-    void OnWindowMinimize(HWND hwnd, const RECT& lastRect, const std::wstring& title, const std::wstring& procName);
+    void OnWindowMinimize(HWND hwnd, const RECT& lastRect, const std::wstring& title, const std::wstring& procName,
+                          bool syncFlush = false);
     void OnWindowRestore(HWND hwnd, const RECT& targetRect, const std::wstring& title, const std::wstring& procName);
     void OnWindowMaximizeToggle(HWND hwnd, const RECT& beforeRect, const RECT& afterRect,
                                 bool isMaximizing, const std::wstring& title, const std::wstring& procName);
@@ -109,6 +110,7 @@ private:
     EffectRenderer& renderer_;
 
     std::vector<PreMaskCreatedEntry> preMaskedCreated_;
+    std::vector<PreMaskCreatedEntry> pendingRestoreCloaks_;
     std::vector<PendingOpen> pendingOpens_;
     std::vector<ActiveTransition> active_;
     std::chrono::steady_clock::time_point lastFrameTime_{};

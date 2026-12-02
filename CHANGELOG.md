@@ -4,6 +4,23 @@ All notable changes to **WinVfx** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.2] - 2026-12-02
+
+### Fixed
+- **AppContainer / MSIX Hook Loading (WhatsApp, Snipping Tool, Store Apps)**:
+  - Granted `ALL APPLICATION PACKAGES` (`*S-1-15-2-1`) Read+Execute ACL on `WinVfxHook64.dll` via CMake post-build so `WH_CALLWNDPROC` loads cleanly into sandboxed MSIX apps.
+- **Duplicate Taskbar Window on WebView2 Apps (e.g., WhatsApp)**:
+  - Guarded `WinVfx_SetCloak(0)` in `WinVfxHook64.dll` with `WinVfx_CloakedByHook` property so `HWND_BROADCAST` never uncloaks an app's own hidden background windows.
+  - Excluded embedded WebView2 host (`msedgewebview2.exe`), `Chrome_WidgetWin_0`, and shell host processes across `WindowFilter`, `WindowTracker`, and `WinVfxHook64.dll`; prevented `SWP_FRAMECHANGED` / `RedrawWindow` calls on invisible windows.
+  - Tightened Restore cloak triggers to genuine restore transitions (`SC_RESTORE` / leaving iconic `-32000,-32000` coordinates) and added a `150 ms` orphan-cloak auto-uncloak guard.
+- **Minimize & Restore VSync Synchronization**:
+  - Added synchronous Pre-Minimize notification (`SendMessageTimeoutW`) + `DwmFlush()` VSync barrier so Genie frame 0 is composited on screen *before* DWM hides the real window (fixing intermittent titlebar & taskbar-click minimize blinks).
+  - Tracked minimized state via harmless `WinVfx_WasMinimized` property (surviving `win32k` clearing `WS_MINIMIZE` before `WM_WINDOWPOSCHANGING`) and added live `DWM_CLOAKED_APP` detection in `OnWindowRestore`.
+  - Added immediate frame-0 `RenderFrame(false)` commit on Minimize and Close transitions.
+
+### Tests
+- Expanded `winvfx_tests.exe` to **29/29** passing checks (added `msedgewebview2.exe` and `Chrome_WidgetWin_0` exclusion tests).
+
 ## [0.1.1] - 2026-12-02
 
 ### Fixed

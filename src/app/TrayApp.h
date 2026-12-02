@@ -15,7 +15,7 @@ struct TrayCallbacks {
     std::function<void()> onRestoreAll;
     std::function<void()> onDisplayChanged;
     std::function<void(HWND)> onShellWindowCreated;
-    std::function<void(HWND, bool)> onHookWindowShown; // (hwnd, isRestore)
+    std::function<void(HWND, int)> onHookWindowEvent; // kind: 1=Open, 2=Restore, 3=PreMinimize
     std::function<void()> onExit;
 };
 

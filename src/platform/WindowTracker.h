@@ -37,6 +37,9 @@ public:
     // Called from TrayApp when WinVfxHook64.dll synchronously cloaks a newly showing app window
     void OnHookWindowShown(HWND hwnd);
 
+    // Pure in-memory lookup (safe to call during synchronous SendMessageTimeout from target process)
+    bool GetCachedWindowInfo(HWND hwnd, RECT& outBounds, std::wstring& outTitle, std::wstring& outProc) const;
+
     // Periodic housekeeping (prune dead windows, refresh titles/bounds)
     void Tick();
 

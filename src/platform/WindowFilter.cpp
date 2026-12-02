@@ -76,12 +76,22 @@ bool WindowFilter::IsExcludedClassName(const std::wstring& cls) {
         L"MSCTFIME UI",
         L"EdgeUiInputTopWndClass",
         L"Shell_InputSwitchTopLevelWindow",
-        L"NarratorHelperWindow"
+        L"NarratorHelperWindow",
+        L"Chrome_WidgetWin_0"
     };
     for (const wchar_t* ex : kExcluded) {
         if (cls == ex) return true;
     }
     return false;
+}
+
+bool WindowFilter::IsExcludedProcessName(const std::wstring& procNameLower) {
+    return procNameLower == L"msedgewebview2.exe" ||
+           procNameLower == L"searchhost.exe" ||
+           procNameLower == L"startmenuexperiencehost.exe" ||
+           procNameLower == L"shellexperiencehost.exe" ||
+           procNameLower == L"textinputhost.exe" ||
+           procNameLower == L"lockapp.exe";
 }
 
 bool WindowFilter::IsTrackableAppWindow(HWND hwnd) {
@@ -114,6 +124,9 @@ bool WindowFilter::IsTrackableAppWindow(HWND hwnd) {
 
     std::wstring cls = GetWindowClassName(hwnd);
     if (cls.empty() || IsExcludedClassName(cls)) return false;
+
+    std::wstring proc = GetWindowProcessName(hwnd);
+    if (!proc.empty() && IsExcludedProcessName(proc)) return false;
 
     // Skip tiny invisible helper windows (when not iconic)
     if (!IsIconic(hwnd)) {

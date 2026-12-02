@@ -216,8 +216,8 @@ LRESULT TrayApp::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (wmHookShow_ != 0 && msg == wmHookShow_) {
-        if (wp != 0 && cb_.onHookWindowShown) {
-            cb_.onHookWindowShown(reinterpret_cast<HWND>(wp), lp == 2);
+        if (wp != 0 && cb_.onHookWindowEvent) {
+            cb_.onHookWindowEvent(reinterpret_cast<HWND>(wp), static_cast<int>(lp));
         }
         return 0;
     }

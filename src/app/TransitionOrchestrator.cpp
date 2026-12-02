@@ -71,6 +71,17 @@ void TransitionOrchestrator::OnHookWindowShown(HWND hwnd, bool isRestore) {
         masker_.UnmaskWindow(hwnd);
         return;
     }
+    if (isRestore) {
+        // Tight 150ms orphan-cloak guard: if EVENT_SYSTEM_MINIMIZEEND does not start a Restore
+        // animation within 150ms, immediately uncloak so no app (like WhatsApp) ever sits cloaked!
+        bool alreadyPending = false;
+        for (auto& e : pendingRestoreCloaks_) {
+            if (e.hwnd == hwnd) { e.createdAt = std::chrono::steady_clock::now(); alreadyPending = true; break; }
+        }
+        if (!alreadyPending) {
+            pendingRestoreCloaks_.push_back(PreMaskCreatedEntry{ hwnd, std::chrono::steady_clock::now() });
+        }
+    }
     std::wstring proc = WindowFilter::GetWindowProcessName(hwnd);
     std::wstring cls = WindowFilter::GetWindowClassName(hwnd);
     std::printf("[HOOK-CLOAK] hwnd=0x%p (%ls / %ls) sync-cloaked before %s frame 0!\n",
@@ -106,12 +117,10 @@ void TransitionOrchestrator::OnWindowCreatedPreMask(HWND hwnd) {
 }
 
 void TransitionOrchestrator::CheckPreMaskExpiry() {
-    if (preMaskedCreated_.empty()) return;
     auto now = std::chrono::steady_clock::now();
     for (auto it = preMaskedCreated_.begin(); it != preMaskedCreated_.end(); ) {
         auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->createdAt).count();
         if (!IsWindow(it->hwnd) || ageMs > 450) {
-            // Only unmask if it isn't actively animating or in pendingOpens_
             bool stillOwned = false;
             for (const auto& p : pendingOpens_) {
                 if (p.hwnd == it->hwnd) { stillOwned = true; break; }
@@ -123,6 +132,25 @@ void TransitionOrchestrator::CheckPreMaskExpiry() {
                 masker_.UnmaskWindow(it->hwnd);
             }
             it = preMaskedCreated_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // Tight 150ms orphan-cloak guard for Restore hooks that never triggered EVENT_SYSTEM_MINIMIZEEND
+    for (auto it = pendingRestoreCloaks_.begin(); it != pendingRestoreCloaks_.end(); ) {
+        auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->createdAt).count();
+        bool animating = false;
+        for (const auto& a : active_) {
+            if (a.hwnd == it->hwnd) { animating = true; break; }
+        }
+        if (animating) {
+            it = pendingRestoreCloaks_.erase(it);
+        } else if (!IsWindow(it->hwnd) || ageMs > 150) {
+            if (IsWindow(it->hwnd)) {
+                masker_.UnmaskWindow(it->hwnd);
+            }
+            it = pendingRestoreCloaks_.erase(it);
         } else {
             ++it;
         }
@@ -376,10 +404,20 @@ void TransitionOrchestrator::OnWindowClose(HWND hwnd, const RECT& lastRect,
     std::printf("[PLAY] Close hwnd=0x%p (%ls) tex=%ux%u\n", hwnd, procName.c_str(), tr.primaryTex.width, tr.primaryTex.height);
     active_.push_back(std::move(tr));
     hasPrevFrameTime_ = false;
+    RenderFrame(false); // Commit frame 0 immediately so there is no 1-frame disappearance blink!
 }
 
 void TransitionOrchestrator::OnWindowMinimize(HWND hwnd, const RECT& lastRect,
-                                              const std::wstring& title, const std::wstring& procName) {
+                                              const std::wstring& title, const std::wstring& procName,
+                                              bool syncFlush) {
+    // Deduplicate when synchronous Pre-Minimize hook already started Genie frame 0 before
+    // EVENT_SYSTEM_MINIMIZESTART arrived!
+    for (const auto& tr : active_) {
+        if (tr.hwnd == hwnd && tr.type == TransitionType::Minimize && tr.elapsedSec < 0.25f) {
+            return;
+        }
+    }
+
     CachedSnapshot snap = frameCache_.GetSnapshot(hwnd);
     // Pause active WGC capture while minimized, keeping the crisp snapshot for Restore!
     frameCache_.PauseSessionKeepSnapshot(hwnd);
@@ -411,13 +449,26 @@ void TransitionOrchestrator::OnWindowMinimize(HWND hwnd, const RECT& lastRect,
     tr.direction = 1.0f;
     tr.masksRealWindow = false;
 
-    std::printf("[PLAY] Minimize hwnd=0x%p (%ls) tex=%ux%u\n", hwnd, procName.c_str(), tr.primaryTex.width, tr.primaryTex.height);
+    std::printf("[PLAY%s] Minimize hwnd=0x%p (%ls) tex=%ux%u\n",
+                syncFlush ? "-SYNC" : "", hwnd, procName.c_str(),
+                tr.primaryTex.width, tr.primaryTex.height);
     active_.push_back(std::move(tr));
     hasPrevFrameTime_ = false;
+    RenderFrame(false); // Commit frame 0 immediately
+    if (syncFlush) {
+        // Wait for DWM to finish compositing our 1:1 overlay frame 0 BEFORE returning to the target
+        // window so DWM cannot hide the real window 1 frame before the overlay finishes GPU presentation!
+        DwmFlush();
+    }
 }
 
 void TransitionOrchestrator::OnWindowRestore(HWND hwnd, const RECT& targetRect,
                                              const std::wstring& title, const std::wstring& procName) {
+    pendingRestoreCloaks_.erase(
+        std::remove_if(pendingRestoreCloaks_.begin(), pendingRestoreCloaks_.end(),
+                       [hwnd](const PreMaskCreatedEntry& e) { return e.hwnd == hwnd; }),
+        pendingRestoreCloaks_.end());
+
     float prevP = 1.0f;
     bool hadPrev = FindAndCancelExisting(hwnd, &prevP);
     if (ShouldSkipVfx() || !config_.animateRestore) {
@@ -437,6 +488,15 @@ void TransitionOrchestrator::OnWindowRestore(HWND hwnd, const RECT& targetRect,
         masker_.UnmaskWindow(hwnd);
         frameCache_.EnsureSession(hwnd, true);
         return;
+    }
+
+    // Check both our registered cloak state AND live DWMWA_CLOAKED bit (in case EVENT_SYSTEM_MINIMIZEEND
+    // arrived before the posted wmHookShow(hwnd, 2) message was dispatched!)
+    DWORD cloakedVal = 0;
+    if (!masker_.IsHookCloaked(hwnd) &&
+        SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloakedVal, sizeof(cloakedVal))) &&
+        (cloakedVal & DWM_CLOAKED_APP) != 0) {
+        masker_.RegisterHookCloaked(hwnd);
     }
 
     // If WinVfxHook64.dll already cloaked this window synchronously on Restore, keep it cloaked
@@ -579,7 +639,7 @@ void TransitionOrchestrator::OnWindowMaximizeToggle(HWND hwnd, const RECT& befor
 }
 
 bool TransitionOrchestrator::NeedsTick() const {
-    if (!active_.empty() || !pendingOpens_.empty()) return true;
+    if (!active_.empty() || !pendingOpens_.empty() || !pendingRestoreCloaks_.empty()) return true;
     for (const auto& ov : overlays_.Overlays()) {
         if (ov->dirty) return true;
     }
@@ -600,6 +660,8 @@ void TransitionOrchestrator::StepAndRender() {
         } else if (!pendingOpens_.empty()) {
             // Fast 1ms poll while waiting for a newly opened window's first painted frame
             Sleep(1);
+        } else if (!pendingRestoreCloaks_.empty()) {
+            Sleep(4);
         }
         hasPrevFrameTime_ = false;
         return;
@@ -761,6 +823,7 @@ void TransitionOrchestrator::RenderFrame(bool useVsync) {
 
 void TransitionOrchestrator::CancelAllAndRestore() {
     preMaskedCreated_.clear();
+    pendingRestoreCloaks_.clear();
     pendingOpens_.clear();
     active_.clear();
     hasPrevFrameTime_ = false;

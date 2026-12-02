@@ -78,6 +78,15 @@ void WindowTracker::RegisterExistingWindows() {
     }
 }
 
+bool WindowTracker::GetCachedWindowInfo(HWND hwnd, RECT& outBounds, std::wstring& outTitle, std::wstring& outProc) const {
+    auto it = tracked_.find(hwnd);
+    if (it == tracked_.end()) return false;
+    outBounds = it->second.lastBounds;
+    outTitle = it->second.title;
+    outProc = it->second.procName;
+    return outBounds.right > outBounds.left && outBounds.bottom > outBounds.top;
+}
+
 void WindowTracker::OnHookWindowShown(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     auto it = tracked_.find(hwnd);
@@ -106,6 +115,9 @@ void WindowTracker::OnShellWindowCreated(HWND hwnd) {
 
     std::wstring cls = WindowFilter::GetWindowClassName(hwnd);
     if (cls.empty() || WindowFilter::IsExcludedClassName(cls)) return;
+
+    std::wstring proc = WindowFilter::GetWindowProcessName(hwnd);
+    if (!proc.empty() && WindowFilter::IsExcludedProcessName(proc)) return;
 
     LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if (exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return;
@@ -237,6 +249,9 @@ void WindowTracker::HandleEvent(DWORD event, HWND hwnd) {
 
         std::wstring cls = WindowFilter::GetWindowClassName(hwnd);
         if (cls.empty() || WindowFilter::IsExcludedClassName(cls)) break;
+
+        std::wstring proc = WindowFilter::GetWindowProcessName(hwnd);
+        if (!proc.empty() && WindowFilter::IsExcludedProcessName(proc)) break;
 
         bool isAppLike = ((style & (WS_CAPTION | WS_SYSMENU)) == (WS_CAPTION | WS_SYSMENU)) ||
                          cls == L"ApplicationFrameWindow" ||

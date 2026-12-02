@@ -58,7 +58,11 @@ int RunEmergencyRestoreAll() {
     }
 
     EnumWindows([](HWND hwnd, LPARAM) -> BOOL {
+        if (!IsWindowVisible(hwnd)) return TRUE;
+        LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ((style & WS_CHILD) || (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))) return TRUE;
+
         if (ex & WS_EX_LAYERED) {
             BYTE alpha = 255;
             DWORD flags = 0;
@@ -220,10 +224,26 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
     trayCbs.onShellWindowCreated = [&](HWND h) {
         tracker.OnShellWindowCreated(h);
     };
-    trayCbs.onHookWindowShown = [&](HWND h, bool isRestore) {
-        orchestrator.OnHookWindowShown(h, isRestore);
-        if (!isRestore) {
-            tracker.OnHookWindowShown(h);
+    trayCbs.onHookWindowEvent = [&](HWND h, int kind) {
+        if (kind == 3) {
+            // Synchronous Pre-Minimize: commit Genie frame 0 on top BEFORE DWM hides the real window!
+            // Uses strictly in-memory cached metadata (no SendMessage/GetWindowText back to h -> deadlock-free).
+            RECT bounds{};
+            std::wstring title, proc;
+            if (tracker.GetCachedWindowInfo(h, bounds, title, proc)) {
+                RECT liveBounds{};
+                if (!IsIconic(h) && winvfx::GetDwmBounds(h, liveBounds) &&
+                    liveBounds.left > -10000 && liveBounds.top > -10000) {
+                    bounds = liveBounds;
+                }
+                orchestrator.OnWindowMinimize(h, bounds, title, proc, true);
+            }
+        } else {
+            bool isRestore = (kind == 2);
+            orchestrator.OnHookWindowShown(h, isRestore);
+            if (!isRestore) {
+                tracker.OnHookWindowShown(h);
+            }
         }
     };
     trayCbs.onExit = [&]() {

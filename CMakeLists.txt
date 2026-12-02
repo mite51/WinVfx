@@ -67,6 +67,12 @@ target_compile_options(WinVfxHook64 PRIVATE ${WINVFX_COMMON_OPTS})
 target_link_libraries(WinVfxHook64 PRIVATE user32 kernel32)
 target_link_options(WinVfxHook64 PRIVATE /SECTION:.shared,RWS)
 
+# Grant ALL APPLICATION PACKAGES (S-1-15-2-1) Read+Execute so WH_CALLWNDPROC can load into
+# MSIX / AppContainer Windows 11 apps (WhatsApp, Snipping Tool, Store Notepad, etc.)
+add_custom_command(TARGET WinVfxHook64 POST_BUILD
+    COMMAND icacls "$<TARGET_FILE:WinVfxHook64>" /grant "*S-1-15-2-1:(RX)" /Q
+)
+
 # Main Windows Desktop UX Application (System Tray)
 add_executable(WinVfx WIN32
     src/app/main.cpp
