@@ -1,0 +1,770 @@
+#include "app/TransitionOrchestrator.h"
+#include "platform/WindowFilter.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+namespace winvfx {
+
+using namespace std::chrono_literals;
+
+TransitionOrchestrator::TransitionOrchestrator(AppConfig& config,
+                                               WindowMasker& masker,
+                                               FrameCache& frameCache,
+                                               TaskbarLocator& taskbar,
+                                               OverlayManager& overlays,
+                                               EffectRenderer& renderer)
+    : config_(config),
+      masker_(masker),
+      frameCache_(frameCache),
+      taskbar_(taskbar),
+      overlays_(overlays),
+      renderer_(renderer) {}
+
+float TransitionOrchestrator::ComputeProgress(float startP, float endP, float elapsed, float duration) {
+    if (duration <= 1e-4f) return endP;
+    float t = std::clamp(elapsed / duration, 0.0f, 1.0f);
+    return startP + (endP - startP) * t;
+}
+
+bool TransitionOrchestrator::ShouldSkipVfx() const {
+    if (!config_.enabled) return true;
+    if (config_.pauseOnFullscreen && WindowFilter::IsFullscreenAppActive()) {
+        std::printf("[SKIP] Fullscreen app detected -> VFX paused\n");
+        return true;
+    }
+    return false;
+}
+
+bool TransitionOrchestrator::FindAndCancelExisting(HWND hwnd, float* outCurrentProgress) {
+    for (auto it = active_.begin(); it != active_.end(); ++it) {
+        if (it->hwnd == hwnd) {
+            if (outCurrentProgress) *outCurrentProgress = it->currentProgress;
+            if (it->masksRealWindow) {
+                masker_.UnmaskWindow(hwnd);
+            }
+            active_.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
+void TransitionOrchestrator::OnWindowTracked(HWND hwnd) {
+    if (!config_.enabled) return;
+    masker_.SuppressNativeTransitions(hwnd);
+    frameCache_.EnsureSession(hwnd, GetForegroundWindow() == hwnd);
+}
+
+void TransitionOrchestrator::OnWindowForeground(HWND hwnd) {
+    if (!config_.enabled) return;
+    masker_.SuppressNativeTransitions(hwnd);
+    frameCache_.EnsureSession(hwnd, true);
+}
+
+void TransitionOrchestrator::OnHookWindowShown(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    masker_.RegisterHookCloaked(hwnd);
+    if (ShouldSkipVfx() || !config_.animateOpen) {
+        masker_.UnmaskWindow(hwnd);
+        return;
+    }
+    std::wstring proc = WindowFilter::GetWindowProcessName(hwnd);
+    std::wstring cls = WindowFilter::GetWindowClassName(hwnd);
+    std::printf("[HOOK-CLOAK] hwnd=0x%p (%ls / %ls) sync-cloaked before frame 0!\n",
+                hwnd, proc.c_str(), cls.c_str());
+}
+
+void TransitionOrchestrator::OnWindowCreatedPreMask(HWND hwnd) {
+    // If WinVfxHook64.dll already cloaked it via DWMWA_CLOAK, do not add WS_EX_LAYERED on top!
+    if (masker_.IsHookCloaked(hwnd)) return;
+    if (ShouldSkipVfx() || !config_.animateOpen) return;
+    if (!hwnd || !IsWindow(hwnd)) return;
+
+    for (const auto& e : preMaskedCreated_) {
+        if (e.hwnd == hwnd) return;
+    }
+
+    BOOL visAtCreate = IsWindowVisible(hwnd);
+    DWORD cloakedAtCreate = 0;
+    DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloakedAtCreate, sizeof(cloakedAtCreate));
+    RECT r{};
+    GetWindowRect(hwnd, &r);
+    std::wstring proc = WindowFilter::GetWindowProcessName(hwnd);
+    std::wstring cls = WindowFilter::GetWindowClassName(hwnd);
+
+    masker_.SuppressNativeTransitions(hwnd);
+    bool ok = masker_.MaskWindow(hwnd, 0);
+    if (ok) {
+        preMaskedCreated_.push_back(PreMaskCreatedEntry{ hwnd, std::chrono::steady_clock::now() });
+        std::printf("[CREATE-PREMASK] hwnd=0x%p (%ls / %ls) vis=%d cloaked=%lu rect=%ldx%ld\n",
+                    hwnd, proc.c_str(), cls.c_str(), visAtCreate ? 1 : 0, cloakedAtCreate,
+                    r.right - r.left, r.bottom - r.top);
+    }
+}
+
+void TransitionOrchestrator::CheckPreMaskExpiry() {
+    if (preMaskedCreated_.empty()) return;
+    auto now = std::chrono::steady_clock::now();
+    for (auto it = preMaskedCreated_.begin(); it != preMaskedCreated_.end(); ) {
+        auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->createdAt).count();
+        if (!IsWindow(it->hwnd) || ageMs > 450) {
+            // Only unmask if it isn't actively animating or in pendingOpens_
+            bool stillOwned = false;
+            for (const auto& p : pendingOpens_) {
+                if (p.hwnd == it->hwnd) { stillOwned = true; break; }
+            }
+            for (const auto& a : active_) {
+                if (a.hwnd == it->hwnd) { stillOwned = true; break; }
+            }
+            if (!stillOwned && IsWindow(it->hwnd)) {
+                masker_.UnmaskWindow(it->hwnd);
+            }
+            it = preMaskedCreated_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void TransitionOrchestrator::OnWindowOpen(HWND hwnd, const RECT& rect,
+                                          const std::wstring& title, const std::wstring& procName) {
+    (void)rect;
+
+    bool isHookCloaked = masker_.IsHookCloaked(hwnd);
+    bool wasPreMasked = masker_.IsMasked(hwnd);
+    int64_t msSinceCreate = -1;
+    auto nowOpen = std::chrono::steady_clock::now();
+    for (const auto& e : preMaskedCreated_) {
+        if (e.hwnd == hwnd) {
+            msSinceCreate = std::chrono::duration_cast<std::chrono::milliseconds>(nowOpen - e.createdAt).count();
+            break;
+        }
+    }
+    preMaskedCreated_.erase(
+        std::remove_if(preMaskedCreated_.begin(), preMaskedCreated_.end(),
+                       [hwnd](const PreMaskCreatedEntry& e) { return e.hwnd == hwnd; }),
+        preMaskedCreated_.end());
+
+    if (ShouldSkipVfx() || !config_.animateOpen) {
+        if (wasPreMasked) masker_.UnmaskWindow(hwnd);
+        return;
+    }
+
+    masker_.SuppressNativeTransitions(hwnd);
+    taskbar_.TriggerRefresh();
+
+    // Deduplicate pending open entries
+    for (auto& p : pendingOpens_) {
+        if (p.hwnd == hwnd) {
+            if (isHookCloaked) {
+                p.hookCloaked = true;
+                p.preMasked = true;
+            }
+            return;
+        }
+    }
+
+    // If not already cloaked/pre-masked, start WGC in urgent 0ms burst mode
+    if (!wasPreMasked) {
+        frameCache_.EnsureSession(hwnd, true, true);
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    PendingOpen po{};
+    po.hwnd = hwnd;
+    po.title = title;
+    po.procName = procName;
+    po.createdAt = now;
+    po.lastRetryAt = now - 20ms; // Allow immediate first capture attempt
+    po.preMasked = wasPreMasked;
+    po.hookCloaked = isHookCloaked;
+    pendingOpens_.push_back(std::move(po));
+    std::printf("[PENDING-OPEN] hwnd=0x%p (%ls) hookCloaked=%d preMasked=%d dtCreate=%lldms\n",
+                hwnd, procName.c_str(), isHookCloaked ? 1 : 0, wasPreMasked ? 1 : 0, msSinceCreate);
+
+    // Immediately check if a frame is already available
+    ProcessPendingOpens();
+}
+
+void TransitionOrchestrator::ProcessPendingOpens() {
+    CheckPreMaskExpiry();
+    if (pendingOpens_.empty()) return;
+    auto now = std::chrono::steady_clock::now();
+
+    for (auto it = pendingOpens_.begin(); it != pendingOpens_.end(); ) {
+        HWND hwnd = it->hwnd;
+        auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->createdAt).count();
+
+        if (!IsWindow(hwnd) || IsIconic(hwnd) || ageMs > 600) {
+            frameCache_.SetUrgentFast(hwnd, false);
+            if (it->preMasked && IsWindow(hwnd)) {
+                masker_.UnmaskWindow(hwnd);
+            }
+            if (ageMs > 600) {
+                std::printf("[SKIP] Open hwnd=0x%p (%ls): timed out waiting for painted DWM frame\n",
+                            hwnd, it->procName.c_str());
+            }
+            it = pendingOpens_.erase(it);
+            continue;
+        }
+
+        // Check visibility & cloak state: allow our own DWM_CLOAKED_APP (1) while still waiting
+        // for Windows shell cloak (DWM_CLOAKED_SHELL = 2) on UWP apps like Calculator!
+        DWORD cloaked = 0;
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+        DWORD effectiveCloak = it->hookCloaked ? (cloaked & ~DWM_CLOAKED_APP) : cloaked;
+        RECT actualRect{};
+        bool hasBounds = IsWindowVisible(hwnd) && effectiveCloak == 0 && GetDwmBounds(hwnd, actualRect) &&
+                         (actualRect.right - actualRect.left) >= 120 &&
+                         (actualRect.bottom - actualRect.top) >= 80;
+        if (hasBounds && it->uncloakedAtMs < 0) {
+            it->uncloakedAtMs = ageMs;
+        }
+
+        CachedSnapshot snap{};
+        float opaqueRatio = 0.0f;
+
+        if (it->preMasked) {
+            // ZERO-BLINK PATH: Window is completely invisible (LWA_ALPHA=0) since creation or hide-to-tray!
+            if (!hasBounds) {
+                ++it;
+                continue;
+            }
+            // If we already have a crisp cached GPU snapshot (e.g. Steam re-opening from tray), use it in 0ms!
+            CachedSnapshot cached = frameCache_.GetSnapshot(hwnd);
+            if (cached.IsValid()) {
+                snap = std::move(cached);
+                opaqueRatio = 1.0f;
+                it->firstFrameAtMs = 0;
+            } else if ((now - it->lastRetryAt) >= 12ms) {
+                it->lastRetryAt = now;
+                auto tCap0 = std::chrono::steady_clock::now();
+                snap = frameCache_.CaptureMaskedSnapshot(hwnd, &opaqueRatio);
+                auto capDurMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - tCap0).count();
+                if (snap.IsValid()) {
+                    it->firstFrameAtMs = capDurMs;
+                }
+            }
+            if (!snap.IsValid()) {
+                // Safety fallback: if an exotic DirectX app won't render into PrintWindow while LWA_ALPHA=0,
+                // cleanly unmask after 180ms and fall back to our 0ms WGC path!
+                if (ageMs >= 180) {
+                    std::printf("[INFO] Open hwnd=0x%p (%ls): PrintWindow empty at %lldms -> fallback to WGC\n",
+                                hwnd, it->procName.c_str(), ageMs);
+                    it->preMasked = false;
+                    masker_.UnmaskWindow(hwnd);
+                    frameCache_.EnsureSession(hwnd, true, true);
+                }
+                ++it;
+                continue;
+            }
+            if (it->firstFrameAtMs < 0) it->firstFrameAtMs = ageMs;
+        } else {
+            // Standard WGC path (fallback for windows created before EVENT_OBJECT_CREATE or exotic DX windows)
+            snap = frameCache_.GetSnapshot(hwnd);
+            if (!snap.IsValid()) {
+                if ((now - it->lastRetryAt) >= 2ms) {
+                    it->lastRetryAt = now;
+                    frameCache_.EnsureSession(hwnd, true, true);
+                }
+                ++it;
+                continue;
+            }
+            if (it->firstFrameAtMs < 0) {
+                it->firstFrameAtMs = ageMs;
+            }
+            if (!hasBounds) {
+                ++it;
+                continue;
+            }
+            opaqueRatio = frameCache_.EstimateOpaqueRatio(snap);
+            if (opaqueRatio < 0.05f && ageMs < 280) {
+                ++it;
+                continue;
+            }
+            frameCache_.SetUrgentFast(hwnd, false);
+        }
+
+        // Refresh title/proc if they weren't populated yet at creation time
+        std::wstring title = it->title.empty() ? WindowFilter::GetWindowTitle(hwnd) : it->title;
+        std::wstring procName = it->procName.empty() ? WindowFilter::GetWindowProcessName(hwnd) : it->procName;
+
+        ActiveTransition tr{};
+        tr.hwnd = hwnd;
+        tr.type = TransitionType::Open;
+        tr.effect = config_.EffectFor(TransitionType::Open);
+        tr.startRect = RectF::FromRECT(actualRect);
+        tr.endRect = tr.startRect;
+        tr.anchorRect = taskbar_.FindAnchorForWindow(actualRect, title, procName, TransitionType::Open);
+        tr.primaryTex = std::move(snap);
+        tr.startProgress = 1.0f;   // Start collapsed at launch icon
+        tr.endProgress = 0.0f;     // Assemble to full window
+        tr.currentProgress = 1.0f;
+        tr.durationSec = config_.durationSec;
+        tr.direction = -1.0f;
+        tr.masksRealWindow = true;
+
+        if (!it->hookCloaked) {
+            if (!masker_.MaskWindow(hwnd, 0)) {
+                std::printf("[SKIP] Open hwnd=0x%p (%ls): mask failed (elevated/layered)\n", hwnd, procName.c_str());
+                it = pendingOpens_.erase(it);
+                continue;
+            }
+        }
+
+        const char* tag = it->hookCloaked ? "-CLOAKED" : (it->preMasked ? "-ZERO-BLINK" : "");
+        std::printf("[PLAY%s] Open hwnd=0x%p (%ls) total=%lldms (uncloak=%lldms cap=%lldms) tex=%ux%u opaque=%.0f%%\n",
+                    tag,
+                    hwnd, procName.c_str(), ageMs, it->uncloakedAtMs, it->firstFrameAtMs,
+                    tr.primaryTex.width, tr.primaryTex.height, opaqueRatio * 100.0f);
+        active_.push_back(std::move(tr));
+        hasPrevFrameTime_ = false;
+        it = pendingOpens_.erase(it);
+
+        RenderFrame(false); // Immediate non-blocking frame 0 commit
+    }
+}
+
+void TransitionOrchestrator::OnWindowClose(HWND hwnd, const RECT& lastRect,
+                                           const std::wstring& title, const std::wstring& procName) {
+    // Deduplicate rapid duplicate Close/Hide bursts (e.g. Steam hiding to tray)
+    for (const auto& tr : active_) {
+        if (tr.hwnd == hwnd && tr.type == TransitionType::Close && tr.elapsedSec < 0.35f) {
+            return;
+        }
+    }
+
+    CachedSnapshot snap = frameCache_.GetSnapshot(hwnd);
+    bool hiddenAlive = IsWindow(hwnd) && !IsWindowVisible(hwnd);
+    if (hiddenAlive) {
+        // Hide-to-tray app (like Steam/Discord): keep snapshot & pre-mask while hidden so
+        // re-opening from tray plays zero-blink!
+        frameCache_.PauseSessionKeepSnapshot(hwnd);
+    } else {
+        frameCache_.EvictWindow(hwnd);
+        masker_.ForgetWindow(hwnd);
+    }
+
+    float prevP = 0.0f;
+    bool hadPrev = FindAndCancelExisting(hwnd, &prevP);
+    if (hiddenAlive && !ShouldSkipVfx() && config_.animateOpen) {
+        masker_.MaskWindow(hwnd, 0);
+    }
+    if (ShouldSkipVfx() || !config_.animateClose) return;
+    if (!snap.IsValid()) {
+        std::printf("[SKIP] Close hwnd=0x%p (%ls): no cached snapshot\n", hwnd, procName.c_str());
+        return;
+    }
+
+    ActiveTransition tr{};
+    tr.hwnd = hwnd;
+    tr.type = TransitionType::Close;
+    tr.effect = config_.EffectFor(TransitionType::Close);
+    tr.startRect = RectF::FromRECT(lastRect);
+    tr.endRect = tr.startRect;
+    tr.anchorRect = taskbar_.FindAnchorForWindow(lastRect, title, procName, TransitionType::Close);
+    tr.primaryTex = std::move(snap);
+    tr.startProgress = hadPrev ? prevP : 0.0f;
+    tr.endProgress = 1.0f;
+    tr.currentProgress = tr.startProgress;
+    tr.durationSec = config_.durationSec * (1.0f - tr.startProgress * 0.5f);
+    tr.direction = 1.0f;
+    tr.masksRealWindow = false; // Real window is already closing
+
+    std::printf("[PLAY] Close hwnd=0x%p (%ls) tex=%ux%u\n", hwnd, procName.c_str(), tr.primaryTex.width, tr.primaryTex.height);
+    active_.push_back(std::move(tr));
+    hasPrevFrameTime_ = false;
+}
+
+void TransitionOrchestrator::OnWindowMinimize(HWND hwnd, const RECT& lastRect,
+                                              const std::wstring& title, const std::wstring& procName) {
+    CachedSnapshot snap = frameCache_.GetSnapshot(hwnd);
+    // Pause active WGC capture while minimized, keeping the crisp snapshot for Restore!
+    frameCache_.PauseSessionKeepSnapshot(hwnd);
+
+    float prevP = 0.0f;
+    bool hadPrev = FindAndCancelExisting(hwnd, &prevP);
+    if (ShouldSkipVfx() || !config_.animateMinimize) return;
+    if (!snap.IsValid()) {
+        std::printf("[SKIP] Minimize hwnd=0x%p (%ls): no cached snapshot\n", hwnd, procName.c_str());
+        return;
+    }
+
+    // PRE-MASK while minimized so when the user later clicks Restore, the real window starts
+    // at LWA_ALPHA = 0 from microsecond 0 — completely eliminating the 1-frame Restore blink!
+    if (config_.animateRestore) {
+        masker_.MaskWindow(hwnd, 0);
+    }
+
+    ActiveTransition tr{};
+    tr.hwnd = hwnd;
+    tr.type = TransitionType::Minimize;
+    tr.effect = config_.EffectFor(TransitionType::Minimize);
+    tr.startRect = RectF::FromRECT(lastRect);
+    tr.endRect = tr.startRect;
+    tr.anchorRect = taskbar_.FindAnchorForWindow(lastRect, title, procName, TransitionType::Minimize);
+    tr.primaryTex = std::move(snap);
+    tr.startProgress = hadPrev ? prevP : 0.0f;
+    tr.endProgress = 1.0f;
+    tr.currentProgress = tr.startProgress;
+    tr.durationSec = config_.durationSec * std::max(0.25f, 1.0f - tr.startProgress);
+    tr.direction = 1.0f;
+    tr.masksRealWindow = false;
+
+    std::printf("[PLAY] Minimize hwnd=0x%p (%ls) tex=%ux%u\n", hwnd, procName.c_str(), tr.primaryTex.width, tr.primaryTex.height);
+    active_.push_back(std::move(tr));
+    hasPrevFrameTime_ = false;
+}
+
+void TransitionOrchestrator::OnWindowRestore(HWND hwnd, const RECT& targetRect,
+                                             const std::wstring& title, const std::wstring& procName) {
+    float prevP = 1.0f;
+    bool hadPrev = FindAndCancelExisting(hwnd, &prevP);
+    if (ShouldSkipVfx() || !config_.animateRestore) {
+        masker_.UnmaskWindow(hwnd);
+        frameCache_.EnsureSession(hwnd, true);
+        return;
+    }
+
+    CachedSnapshot snap = frameCache_.GetSnapshot(hwnd);
+    if (!snap.IsValid()) {
+        // Not cached yet: ensure unmasked briefly to capture a crisp frame
+        masker_.UnmaskWindow(hwnd);
+        snap = frameCache_.CaptureFreshSnapshot(hwnd, 0, 50ms);
+    }
+    if (!snap.IsValid()) {
+        std::printf("[SKIP] Restore hwnd=0x%p (%ls): no snapshot\n", hwnd, procName.c_str());
+        masker_.UnmaskWindow(hwnd);
+        frameCache_.EnsureSession(hwnd, true);
+        return;
+    }
+
+    // Ensure masked (if pre-masked on Minimize, this is already alpha=0 with zero raw-window flash!)
+    if (!masker_.MaskWindow(hwnd, 0)) {
+        std::printf("[SKIP] Restore hwnd=0x%p (%ls): mask failed\n", hwnd, procName.c_str());
+        frameCache_.EnsureSession(hwnd, true);
+        return;
+    }
+
+    ActiveTransition tr{};
+    tr.hwnd = hwnd;
+    tr.type = TransitionType::Restore;
+    tr.effect = config_.EffectFor(TransitionType::Restore);
+    tr.startRect = RectF::FromRECT(targetRect);
+    tr.endRect = tr.startRect;
+    tr.anchorRect = taskbar_.FindAnchorForWindow(targetRect, title, procName, TransitionType::Restore);
+    tr.primaryTex = std::move(snap);
+    tr.startProgress = hadPrev ? prevP : 1.0f;
+    tr.endProgress = 0.0f;
+    tr.currentProgress = tr.startProgress;
+    tr.durationSec = config_.durationSec * std::max(0.25f, tr.startProgress);
+    tr.direction = -1.0f;
+    tr.masksRealWindow = true;
+
+    std::printf("[PLAY] Restore hwnd=0x%p (%ls) tex=%ux%u\n", hwnd, procName.c_str(), tr.primaryTex.width, tr.primaryTex.height);
+    active_.push_back(std::move(tr));
+    hasPrevFrameTime_ = false;
+    RenderFrame(false);
+}
+
+void TransitionOrchestrator::OnPreMaximizeIntent(HWND hwnd) {
+    if (ShouldSkipVfx() || !config_.animateMaximize) return;
+
+    // Don't double-arm if already holding or animating this window
+    for (const auto& tr : active_) {
+        if (tr.hwnd == hwnd) return;
+    }
+
+    CachedSnapshot beforeSnap = frameCache_.GetSnapshot(hwnd);
+    if (!beforeSnap.IsValid()) return;
+
+    RECT r{};
+    if (!GetDwmBounds(hwnd, r)) return;
+
+    ActiveTransition hold{};
+    hold.hwnd = hwnd;
+    hold.type = IsZoomed(hwnd) ? TransitionType::Unmaximize : TransitionType::Maximize;
+    hold.effect = EffectKind::ElasticMorph;
+    hold.startRect = RectF::FromRECT(r);
+    hold.endRect = hold.startRect;
+    hold.anchorRect = hold.startRect;
+    hold.primaryTex = std::move(beforeSnap);
+    hold.startProgress = 0.0f;
+    hold.endProgress = 1.0f;
+    hold.currentProgress = 0.0f;
+    hold.durationSec = config_.durationSec * 0.70f;
+    hold.direction = IsZoomed(hwnd) ? -1.0f : 1.0f;
+    hold.masksRealWindow = true;
+    hold.isPreMaximizeHold = true;
+    hold.holdExpiresAt = std::chrono::steady_clock::now() + 130ms;
+
+    // OVERLAY-FIRST: Commit exact 1:1 frozen overlay BEFORE masking and BEFORE the click reaches the app!
+    active_.push_back(std::move(hold));
+    hasPrevFrameTime_ = false;
+    RenderFrame(false);
+
+    if (!masker_.MaskWindow(hwnd, 0)) {
+        FindAndCancelExisting(hwnd, nullptr);
+        overlays_.ClearAllDirty();
+    } else {
+        std::printf("[PRE-MASK] Armed maximize hold for hwnd=0x%p\n", hwnd);
+    }
+}
+
+void TransitionOrchestrator::OnWindowMaximizeToggle(HWND hwnd, const RECT& beforeRect, const RECT& afterRect,
+                                                    bool isMaximizing, const std::wstring& title, const std::wstring& procName) {
+    (void)title;
+
+    if (ShouldSkipVfx() || !config_.animateMaximize) {
+        FindAndCancelExisting(hwnd, nullptr);
+        return;
+    }
+
+    // Check if our pre-click hook already froze & masked this window BEFORE Windows resized it!
+    for (auto& tr : active_) {
+        if (tr.hwnd == hwnd && tr.isPreMaximizeHold) {
+            tr.isPreMaximizeHold = false;
+            tr.type = isMaximizing ? TransitionType::Maximize : TransitionType::Unmaximize;
+            tr.endRect = RectF::FromRECT(afterRect);
+            tr.anchorRect = tr.endRect;
+            tr.elapsedSec = 0.0f;
+            tr.currentProgress = 0.0f;
+            tr.direction = isMaximizing ? 1.0f : -1.0f;
+            hasPrevFrameTime_ = false;
+            std::printf("[PLAY-SEAMLESS] %s hwnd=0x%p (%ls) tex=%ux%u\n",
+                        isMaximizing ? "Maximize" : "Unmaximize",
+                        hwnd, procName.c_str(), tr.primaryTex.width, tr.primaryTex.height);
+            RenderFrame(false);
+            return;
+        }
+    }
+
+    FindAndCancelExisting(hwnd, nullptr);
+
+    CachedSnapshot beforeSnap = frameCache_.GetSnapshot(hwnd);
+    if (!beforeSnap.IsValid()) return;
+
+    ActiveTransition tr{};
+    tr.hwnd = hwnd;
+    tr.type = isMaximizing ? TransitionType::Maximize : TransitionType::Unmaximize;
+    tr.effect = EffectKind::ElasticMorph;
+    tr.startRect = RectF::FromRECT(beforeRect);
+    tr.endRect = RectF::FromRECT(afterRect);
+    tr.anchorRect = tr.endRect;
+    tr.primaryTex = std::move(beforeSnap);
+    tr.startProgress = 0.0f;
+    tr.endProgress = 1.0f;
+    tr.currentProgress = 0.0f;
+    tr.durationSec = config_.durationSec * 0.70f;
+    tr.direction = isMaximizing ? 1.0f : -1.0f;
+    tr.masksRealWindow = true;
+
+    std::printf("[PLAY] %s hwnd=0x%p (%ls) tex=%ux%u\n",
+                isMaximizing ? "Maximize" : "Unmaximize",
+                hwnd, procName.c_str(), tr.primaryTex.width, tr.primaryTex.height);
+
+    // Fallback (e.g. Win+Up keyboard shortcut): overlay-first masking
+    active_.push_back(std::move(tr));
+    hasPrevFrameTime_ = false;
+    RenderFrame(false);
+
+    if (!masker_.MaskWindow(hwnd, 0)) {
+        FindAndCancelExisting(hwnd, nullptr);
+        overlays_.ClearAllDirty();
+    }
+}
+
+bool TransitionOrchestrator::NeedsTick() const {
+    if (!active_.empty() || !pendingOpens_.empty()) return true;
+    for (const auto& ov : overlays_.Overlays()) {
+        if (ov->dirty) return true;
+    }
+    return false;
+}
+
+void TransitionOrchestrator::StepAndRender() {
+    ProcessPendingOpens();
+
+    if (active_.empty()) {
+        // If only pendingOpens_ are waiting, sleep briefly (~8ms) without burning CPU
+        bool anyDirty = false;
+        for (const auto& ov : overlays_.Overlays()) {
+            if (ov->dirty) { anyDirty = true; break; }
+        }
+        if (anyDirty) {
+            RenderFrame(true);
+        } else if (!pendingOpens_.empty()) {
+            // Fast 1ms poll while waiting for a newly opened window's first painted frame
+            Sleep(1);
+        }
+        hasPrevFrameTime_ = false;
+        return;
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    float dt = 0.0f;
+    if (hasPrevFrameTime_) {
+        dt = std::chrono::duration<float>(now - lastFrameTime_).count();
+        dt = std::clamp(dt, 0.001f, 0.05f);
+    }
+    lastFrameTime_ = now;
+    hasPrevFrameTime_ = true;
+
+    // Advance all active transitions with VSync overlap handoff on unmask
+    for (auto& tr : active_) {
+        if (tr.unmaskedForHandoff) {
+            if (tr.handoffHoldFrames > 0) {
+                tr.handoffHoldFrames--;
+            } else {
+                tr.completed = true;
+            }
+            continue;
+        }
+
+        if (tr.isPreMaximizeHold) {
+            if (tr.masksRealWindow && masker_.EnforceMaskZero(tr.hwnd)) {
+                std::printf("[RE-CLAMP] Re-masked hwnd=0x%p during hold\n", tr.hwnd);
+            }
+            // Waiting up to 130ms for LOCATIONCHANGE after a caption maximize click;
+            // if the app didn't maximize, release the hold cleanly with 1-frame overlap!
+            if (now >= tr.holdExpiresAt || !IsWindow(tr.hwnd)) {
+                tr.isPreMaximizeHold = false;
+                masker_.UnmaskWindow(tr.hwnd);
+                tr.unmaskedForHandoff = true;
+                tr.handoffHoldFrames = 1;
+            }
+            continue;
+        }
+
+        // Guard against stubborn WinUI/WPF apps resetting their own alpha/exstyle mid-animation
+        // (skip for hook-cloaked windows which are hidden via DWMWA_CLOAK without WS_EX_LAYERED!)
+        if (tr.masksRealWindow && !masker_.IsHookCloaked(tr.hwnd) && masker_.EnforceMaskZero(tr.hwnd)) {
+            std::printf("[RE-CLAMP] Re-masked hwnd=0x%p mid-animation (p=%.2f)\n", tr.hwnd, tr.currentProgress);
+        }
+
+        tr.elapsedSec += dt;
+        tr.currentProgress = ComputeProgress(tr.startProgress, tr.endProgress, tr.elapsedSec, tr.durationSec);
+        if (tr.elapsedSec >= tr.durationSec) {
+            tr.currentProgress = tr.endProgress;
+            if (tr.masksRealWindow) {
+                // Unmask the real window now AND hold the flat 1:1 overlay for 1-2 VSync frames
+                // while DWM finishes compositing the real window underneath -> zero-blink handoff!
+                masker_.UnmaskWindow(tr.hwnd);
+                frameCache_.EnsureSession(tr.hwnd, GetForegroundWindow() == tr.hwnd);
+                tr.unmaskedForHandoff = true;
+                tr.handoffHoldFrames = (tr.effect == EffectKind::ElasticMorph) ? 1 : 2;
+            } else {
+                tr.completed = true;
+            }
+        }
+    }
+
+    // Remove completed transitions before drawing this frame so handoff happens on the exact same VSync!
+    active_.erase(
+        std::remove_if(active_.begin(), active_.end(), [](const ActiveTransition& t) { return t.completed; }),
+        active_.end());
+
+    RenderFrame(true);
+
+    if (active_.empty()) {
+        hasPrevFrameTime_ = false;
+    }
+}
+
+void TransitionOrchestrator::RenderFrame(bool useVsync) {
+    const float clearColor[4] = { 0.f, 0.f, 0.f, 0.f };
+    bool vsyncUsed = !useVsync;
+    bool anyPresented = false;
+
+    for (auto& ov : overlays_.Overlays()) {
+        RectF monBounds = ov->BoundsF();
+
+        bool hasItems = false;
+        for (const auto& tr : active_) {
+            if (tr.startRect.Intersects(monBounds) || tr.endRect.Intersects(monBounds) ||
+                tr.anchorRect.Intersects(monBounds)) {
+                hasItems = true;
+                break;
+            }
+        }
+
+        if (!hasItems && !ov->dirty) {
+            continue; // Idle monitor: zero GPU work!
+        }
+
+        // CRITICAL Z-ORDER FIX: Re-assert HWND_TOPMOST while active so newly-activated
+        // or previously-animated windows NEVER obscure running VFX!
+        if (hasItems) {
+            overlays_.EnsureTopmost(*ov);
+        }
+
+        ID3D11RenderTargetView* rtv = ov->rtv.get();
+        winrt::com_ptr<ID3D11Device> dev;
+        rtv->GetDevice(dev.put());
+        winrt::com_ptr<ID3D11DeviceContext> devCtx;
+        dev->GetImmediateContext(devCtx.put());
+
+        devCtx->OMSetRenderTargets(1, &rtv, ov->dsv.get());
+        devCtx->ClearRenderTargetView(rtv, clearColor);
+        devCtx->ClearDepthStencilView(ov->dsv.get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+
+        D3D11_VIEWPORT vp{};
+        vp.Width = static_cast<float>(ov->width);
+        vp.Height = static_cast<float>(ov->height);
+        vp.MaxDepth = 1.0f;
+        devCtx->RSSetViewports(1, &vp);
+
+        if (hasItems) {
+            for (const auto& tr : active_) {
+                if (!tr.startRect.Intersects(monBounds) && !tr.endRect.Intersects(monBounds) &&
+                    !tr.anchorRect.Intersects(monBounds)) {
+                    continue;
+                }
+                RenderItem item{};
+                item.effect = tr.effect;
+                item.startRect = tr.startRect;
+                item.endRect = tr.endRect;
+                item.anchorRect = tr.anchorRect;
+                item.primarySrv = tr.primaryTex.srv.get();
+                item.secondarySrv = tr.secondaryTex.srv.get();
+                item.progress = tr.currentProgress;
+                item.elapsedSec = tr.elapsedSec;
+                item.direction = tr.direction;
+                item.voxelCols = config_.voxelCols;
+                item.voxelRows = config_.voxelRows;
+                item.voxelSwirl = config_.voxelSwirl;
+                item.primaryTexW = static_cast<float>(tr.primaryTex.width);
+                item.primaryTexH = static_cast<float>(tr.primaryTex.height);
+                UINT winDpi = IsWindow(tr.hwnd) ? GetDpiForWindow(tr.hwnd) : 96;
+                item.dpiScale = winDpi > 0 ? std::clamp(static_cast<float>(winDpi) / 96.0f, 1.0f, 3.0f) : 1.0f;
+
+                renderer_.DrawItem(*ov, item);
+            }
+            ov->dirty = true;
+        } else {
+            ov->dirty = false;
+        }
+
+        ov->swapChain->Present(vsyncUsed ? 0 : 1, 0);
+        vsyncUsed = true;
+        anyPresented = true;
+    }
+
+    if (anyPresented) {
+        overlays_.CommitAll();
+    }
+}
+
+void TransitionOrchestrator::CancelAllAndRestore() {
+    preMaskedCreated_.clear();
+    pendingOpens_.clear();
+    active_.clear();
+    hasPrevFrameTime_ = false;
+    overlays_.ClearAllDirty();
+    masker_.RestoreAll();
+}
+
+} // namespace winvfx

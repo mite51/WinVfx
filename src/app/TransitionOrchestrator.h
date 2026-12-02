@@ -1,0 +1,118 @@
+#pragma once
+
+#include "capture/FrameCache.h"
+#include "common/Types.h"
+#include "platform/TaskbarLocator.h"
+#include "platform/WindowMasker.h"
+#include "render/EffectRenderer.h"
+#include "render/OverlayManager.h"
+
+#include <windows.h>
+#include <chrono>
+#include <string>
+#include <vector>
+
+namespace winvfx {
+
+struct ActiveTransition {
+    HWND hwnd = nullptr;
+    TransitionType type = TransitionType::Minimize;
+    EffectKind effect = EffectKind::Genie;
+
+    RectF startRect{};
+    RectF endRect{};
+    RectF anchorRect{};
+
+    CachedSnapshot primaryTex;
+    CachedSnapshot secondaryTex;
+
+    float startProgress = 0.0f; // Shader progress at t=0
+    float endProgress = 1.0f;   // Shader progress at t=1
+    float currentProgress = 0.0f;
+    float elapsedSec = 0.0f;
+    float durationSec = 0.36f;
+    float direction = 1.0f;     // +1 Out, -1 In
+
+    bool masksRealWindow = false;
+    bool isPreMaximizeHold = false;
+    std::chrono::steady_clock::time_point holdExpiresAt{};
+    bool unmaskedForHandoff = false;
+    int handoffHoldFrames = 0;
+    bool completed = false;
+};
+
+class TransitionOrchestrator {
+public:
+    TransitionOrchestrator(AppConfig& config,
+                           WindowMasker& masker,
+                           FrameCache& frameCache,
+                           TaskbarLocator& taskbar,
+                           OverlayManager& overlays,
+                           EffectRenderer& renderer);
+
+    // Event handlers from WindowTracker
+    void OnWindowTracked(HWND hwnd);
+    void OnWindowForeground(HWND hwnd);
+    void OnWindowOpen(HWND hwnd, const RECT& rect, const std::wstring& title, const std::wstring& procName);
+    void OnWindowClose(HWND hwnd, const RECT& lastRect, const std::wstring& title, const std::wstring& procName);
+    void OnWindowMinimize(HWND hwnd, const RECT& lastRect, const std::wstring& title, const std::wstring& procName);
+    void OnWindowRestore(HWND hwnd, const RECT& targetRect, const std::wstring& title, const std::wstring& procName);
+    void OnWindowMaximizeToggle(HWND hwnd, const RECT& beforeRect, const RECT& afterRect,
+                                bool isMaximizing, const std::wstring& title, const std::wstring& procName);
+    void OnPreMaximizeIntent(HWND hwnd);
+    void OnWindowCreatedPreMask(HWND hwnd);
+    void OnHookWindowShown(HWND hwnd);
+
+    // Expire any pre-masked created windows that never ended up showing
+    void CheckPreMaskExpiry();
+
+    // True when animating OR when an overlay needs a final clear frame
+    bool NeedsTick() const;
+
+    // Advance timelines & render one VSync-locked frame across affected monitors
+    void StepAndRender();
+
+    // Cancel all active animations & restore all masked windows immediately
+    void CancelAllAndRestore();
+
+    // Pure math helper for unit testing progress interpolation
+    static float ComputeProgress(float startP, float endP, float elapsed, float duration);
+
+private:
+    struct PendingOpen {
+        HWND hwnd = nullptr;
+        std::wstring title;
+        std::wstring procName;
+        std::chrono::steady_clock::time_point createdAt{};
+        std::chrono::steady_clock::time_point lastRetryAt{};
+        int64_t uncloakedAtMs = -1;
+        int64_t firstFrameAtMs = -1;
+        bool preMasked = false;
+        bool hookCloaked = false;
+    };
+
+    struct PreMaskCreatedEntry {
+        HWND hwnd = nullptr;
+        std::chrono::steady_clock::time_point createdAt{};
+    };
+
+    bool ShouldSkipVfx() const;
+    bool FindAndCancelExisting(HWND hwnd, float* outCurrentProgress);
+    void ProcessPendingOpens();
+    void RenderFrame(bool useVsync);
+
+    AppConfig& config_;
+    WindowMasker& masker_;
+    FrameCache& frameCache_;
+    TaskbarLocator& taskbar_;
+    OverlayManager& overlays_;
+    EffectRenderer& renderer_;
+
+    std::vector<PreMaskCreatedEntry> preMaskedCreated_;
+    std::vector<PendingOpen> pendingOpens_;
+    std::vector<ActiveTransition> active_;
+    std::chrono::steady_clock::time_point lastFrameTime_{};
+    bool hasPrevFrameTime_ = false;
+};
+
+} // namespace winvfx

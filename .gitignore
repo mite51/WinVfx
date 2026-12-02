@@ -1,0 +1,31 @@
+# Build directories
+build/
+out/
+bin/
+obj/
+
+# Visual Studio / CMake user & cache artifacts
+.vs/
+CMakeUserPresets.json
+*.user
+*.suo
+*.sln.docstates
+*.VC.db
+*.ipch
+
+# Compiled binaries & debug symbols
+*.exe
+*.dll
+*.dll.old*
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.obj
+*.tlog
+*.log
+
+# OS / Editor
+Thumbs.db
+Desktop.ini
+.DS_Store
