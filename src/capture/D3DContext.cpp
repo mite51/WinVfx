@@ -41,6 +41,19 @@ bool D3DContext::Init() {
         device_.put(),
         &obtained,
         context_.put());
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(
+            nullptr,
+            D3D_DRIVER_TYPE_WARP,
+            nullptr,
+            flags,
+            levels,
+            _countof(levels),
+            D3D11_SDK_VERSION,
+            device_.put(),
+            &obtained,
+            context_.put());
+    }
     if (FAILED(hr)) return false;
 
     winrt::com_ptr<ID3D11Multithread> mt;

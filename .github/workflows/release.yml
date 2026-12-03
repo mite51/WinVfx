@@ -1,0 +1,68 @@
+name: Build & Release Portable WinVfx
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (x64 Static CRT)
+        run: cmake -B build/portable -A x64
+
+      - name: Build WinVfx and Tests (Release)
+        run: cmake --build build/portable --config Release --target WinVfx winvfx_tests -- /m
+
+      - name: Run Unit & HLSL Shader Tests
+        run: .\build\portable\Release\winvfx_tests.exe
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: .\scripts\package_portable.ps1 -BuildDir build\portable\Release -OutDir dist
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinVfx-Portable
+          path: dist/WinVfx-Portable.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: WinVfx ${{ github.ref_name }}
+          generate_release_notes: true
+          body: |
+            ## WinVfx Portable (${{ github.ref_name }})
+
+            Zero-dependency portable build for **Windows 11 (x64)** — no installer, no admin rights, and no Visual C++ Redistributable required.
+
+            ### Quick Start
+            1. Download and extract **`WinVfx-Portable.zip`**.
+            2. Run **`WinVfx.exe`** (if Windows SmartScreen prompts on this unsigned preview build, choose *More info* → *Run anyway*).
+            3. Left-click the prism icon in the system tray to open **Settings**, pick one or more transition effects, and tweak speeds/colors live.
+
+            ### Included Effects
+            - **Mac / Genie** — smooth taskbar suction & expansion
+            - **Tile Effect** — Square Grid, Regular Hexagons, Circles, Diamonds, and Tetris Tetrominoes with 6 animations + glowing edges
+            - **Blinds** — Horizontal, Vertical, and Diagonal cuts with Middle Cut, stagger, travel fade, slam shake, and glowing edges
+            - **Cloth Simulation** — 3D Verlet physics with aerodynamic drag (Pinch & Yank, Curtain Drop, Flag Scroll, Tablecloth)
+            - **Portal / Wormhole** — vortex warp with independent start/end spin speeds
+            - **Fire / Ember Burn** — in-place flame front, sparks, and heat shimmer
+            - **Elastic Morph** — 9-slice chrome-preserving Maximize / Unmaximize
+
+            ### Safety
+            - Never injects into `dwm.exe`.
+            - Emergency restore hotkey: **`Ctrl + Alt + Shift + R`** (or `WinVfx.exe --restore-all`).
+          files: |
+            dist/WinVfx-Portable.zip
