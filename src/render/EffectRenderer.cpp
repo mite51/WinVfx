@@ -24,7 +24,7 @@ struct alignas(16) GenieCB {
     float pad0[2];
 };
 
-struct alignas(16) ShatterCB {
+struct alignas(16) TileCB {
     float windowRect[4];
     float anchorRect[4];
     float screenSize[2];
@@ -32,7 +32,38 @@ struct alignas(16) ShatterCB {
     float time;
     float gridSize[2];
     float direction;
-    float spread;
+    float intensity;
+    float shapeId;
+    float behaviorId;
+    float waveMode;
+    float tileSizePx;
+    float gridOrigin[2];
+    float coreGrid[2];
+    float glowColor[3];
+    float glowingEdges;
+    float glowSizePx;
+    float glowCoolTime;
+    float pad0[2];
+};
+
+struct alignas(16) BlindsCB {
+    float windowRect[4];
+    float anchorRect[4];
+    float screenSize[2];
+    float progress;
+    float time;
+    float direction;
+    float orientation;
+    float travelMode;
+    float stripCount;
+    float slamShake;
+    float glowingEdges;
+    float travelDistPx;
+    float stagger;
+    float glowColor[3];
+    float glowSizePx;
+    float glowCoolTime;
+    float pad0[3];
 };
 
 struct alignas(16) PortalCB {
@@ -44,7 +75,9 @@ struct alignas(16) PortalCB {
     float direction;
     float twist;
     float ringGlow;
-    float pad0;
+    float startSpin;
+    float endSpin;
+    float pad0[3];
 };
 
 struct alignas(16) FireCB {
@@ -187,7 +220,8 @@ bool EffectRenderer::BuildSharedStatesAndGeometry() {
         return SUCCEEDED(dev->CreateBuffer(&cbd, nullptr, out.put()));
     };
     if (!makeCb(sizeof(GenieCB), genieCb_)) return false;
-    if (!makeCb(sizeof(ShatterCB), shatterCb_)) return false;
+    if (!makeCb(sizeof(TileCB), tileCb_)) return false;
+    if (!makeCb(sizeof(BlindsCB), blindsCb_)) return false;
     if (!makeCb(sizeof(PortalCB), portalCb_)) return false;
     if (!makeCb(sizeof(FireCB), fireCb_)) return false;
     if (!makeCb(sizeof(MorphCB), morphCb_)) return false;
@@ -273,7 +307,8 @@ bool EffectRenderer::ReloadShaders(std::string* outError) {
     };
 
     reloadUvPipeline(L"genie.hlsl", genieVs_, geniePs_, genieLayout_);
-    reloadUvPipeline(L"glass_shatter.hlsl", shatterVs_, shatterPs_, shatterLayout_);
+    reloadUvPipeline(L"tile_effect.hlsl", tileVs_, tilePs_, tileLayout_);
+    reloadUvPipeline(L"blinds.hlsl", blindsVs_, blindsPs_, blindsLayout_);
     reloadUvPipeline(L"portal_wormhole.hlsl", portalVs_, portalPs_, portalLayout_);
     reloadUvPipeline(L"fire_burn.hlsl", fireVs_, firePs_, fireLayout_);
     reloadUvPipeline(L"elastic_morph.hlsl", morphVs_, morphPs_, morphLayout_);
@@ -287,8 +322,11 @@ void EffectRenderer::DrawItem(const MonitorOverlay& overlay, const RenderItem& i
     case EffectKind::Genie:
         DrawGenie(overlay, item);
         break;
-    case EffectKind::GlassShatter:
-        DrawGlassShatter(overlay, item);
+    case EffectKind::TileEffect:
+        DrawTileEffect(overlay, item);
+        break;
+    case EffectKind::Blinds:
+        DrawBlinds(overlay, item);
         break;
     case EffectKind::PortalWormhole:
         DrawPortalWormhole(overlay, item);
@@ -357,8 +395,8 @@ void EffectRenderer::DrawGenie(const MonitorOverlay& ov, const RenderItem& item)
     ctx->PSSetShaderResources(0, 1, &nullSrv);
 }
 
-void EffectRenderer::DrawGlassShatter(const MonitorOverlay& ov, const RenderItem& item) {
-    if (!shatterVs_ || !shatterPs_) return;
+void EffectRenderer::DrawTileEffect(const MonitorOverlay& ov, const RenderItem& item) {
+    if (!tileVs_ || !tilePs_) return;
     auto* ctx = d3d_.Context();
 
     float ox = static_cast<float>(ov.bounds.left);
@@ -366,13 +404,79 @@ void EffectRenderer::DrawGlassShatter(const MonitorOverlay& ov, const RenderItem
     float w = std::max(1.0f, item.startRect.Width());
     float h = std::max(1.0f, item.startRect.Height());
 
-    // Aspect-adaptive shard density driven by per-effect Shard Count setting
-    float targetShards = std::clamp(item.param0 > 10.0f ? item.param0 : 135.0f, 36.0f, 280.0f);
-    float targetShardPx = std::clamp(std::sqrt(w * h / targetShards), 34.0f, 180.0f);
-    int cols = std::clamp(static_cast<int>(std::round(w / targetShardPx)), 4, 22);
-    int rows = std::clamp(static_cast<int>(std::round(h / targetShardPx)), 4, 18);
+    int shape = std::clamp(static_cast<int>(std::round(item.param0)), 0, 4);
+    int behavior = std::clamp(static_cast<int>(std::round(item.param1)), 0, 5);
+    int waveMode = std::clamp(static_cast<int>(std::round(item.param2)), 0, 3);
+    float tileSizePx = std::clamp(item.param3 >= 4.0f ? item.param3 : 56.0f, 4.0f, 140.0f);
+    float intensity = std::clamp(item.param4 > 0.05f ? item.param4 : 1.0f, 0.35f, 2.5f);
+    float glowingEdges = item.param5;
+    float glowSizePx = std::clamp(item.param6 > 0.5f ? item.param6 : 6.0f, 1.5f, 32.0f);
+    float glowCoolTime = std::clamp(item.param7, 0.0f, 0.55f);
 
-    ShatterCB cb{};
+    // Safe GPU instance cap (65,536 instances allows true 4px tiles on typical windows without TDR on 4K)
+    constexpr float kMaxInstances = 65536.0f;
+
+    int coreCols = 8, coreRows = 6;
+    int instCols = 8, instRows = 6;
+    UINT instanceCount = 48;
+    float originX = 0.0f, originY = 0.0f;
+
+    if (shape == 1) {
+        // Perfect pointy-top Regular Hexagons (row stride = hexW * sqrt(3)/2)
+        constexpr float kRowRatio = 0.86602540f;
+        float hexW = tileSizePx;
+        float minHexW = std::sqrt((w * h) / (kRowRatio * (kMaxInstances * 0.80f)));
+        hexW = std::max(hexW, std::max(4.0f, minHexW));
+        tileSizePx = hexW;
+        float rowStep = hexW * kRowRatio;
+        coreCols = std::max(2, static_cast<int>(std::ceil(w / hexW)));
+        coreRows = std::max(2, static_cast<int>(std::ceil(h / rowStep)));
+        instCols = coreCols + 3;
+        instRows = coreRows + 3;
+        instanceCount = static_cast<UINT>(instCols * instRows);
+        originX = -1.0f;
+        originY = -1.0f;
+    } else if (shape == 3) {
+        // Interlocking 45-degree Diamonds
+        float diaSz = tileSizePx * 1.35f;
+        float minDiaSz = std::sqrt((w * h) / (0.5f * (kMaxInstances * 0.80f)));
+        diaSz = std::max(diaSz, std::max(5.4f, minDiaSz));
+        tileSizePx = diaSz / 1.35f;
+        float rowStep = diaSz * 0.5f;
+        coreCols = std::max(2, static_cast<int>(std::ceil(w / diaSz)));
+        coreRows = std::max(2, static_cast<int>(std::ceil(h / rowStep)));
+        instCols = coreCols + 3;
+        instRows = coreRows + 3;
+        instanceCount = static_cast<UINT>(instCols * instRows);
+        originX = -1.0f;
+        originY = -1.0f;
+    } else if (shape == 4) {
+        // Tetris Tetrominoes: 4 exact pieces per 4x4 macro-block!
+        float blockSz = tileSizePx;
+        float minBlockSz = std::sqrt((w * h) / (4.0f * (kMaxInstances * 0.80f)));
+        blockSz = std::max(blockSz, std::max(4.0f, minBlockSz));
+        tileSizePx = blockSz;
+        float macroSz = blockSz * 4.0f;
+        coreCols = std::max(1, static_cast<int>(std::ceil(w / macroSz)));
+        coreRows = std::max(1, static_cast<int>(std::ceil(h / macroSz)));
+        instCols = coreCols;
+        instRows = coreRows;
+        instanceCount = static_cast<UINT>(coreCols * coreRows * 4);
+        originX = 0.0f;
+        originY = 0.0f;
+    } else {
+        // Square Grid (0) or Circles (2): true 4px support up to 65,536 tiles!
+        float sqSz = std::max(tileSizePx, std::sqrt((w * h) / kMaxInstances));
+        coreCols = std::max(2, static_cast<int>(std::round(w / sqSz)));
+        coreRows = std::max(2, static_cast<int>(std::round(h / sqSz)));
+        instCols = coreCols;
+        instRows = coreRows;
+        instanceCount = static_cast<UINT>(instCols * instRows);
+        originX = 0.0f;
+        originY = 0.0f;
+    }
+
+    TileCB cb{};
     cb.windowRect[0] = item.startRect.left - ox;
     cb.windowRect[1] = item.startRect.top - oy;
     cb.windowRect[2] = item.startRect.right - ox;
@@ -385,39 +489,137 @@ void EffectRenderer::DrawGlassShatter(const MonitorOverlay& ov, const RenderItem
     cb.screenSize[1] = static_cast<float>(ov.height);
     cb.progress = item.progress;
     cb.time = item.elapsedSec;
-    cb.gridSize[0] = static_cast<float>(cols);
-    cb.gridSize[1] = static_cast<float>(rows);
+    cb.gridSize[0] = static_cast<float>(instCols);
+    cb.gridSize[1] = static_cast<float>(instRows);
     cb.direction = item.direction;
-    cb.spread = std::clamp(item.param1 > 0.05f ? item.param1 : 1.0f, 0.3f, 2.5f);
+    cb.intensity = intensity;
+    cb.shapeId = static_cast<float>(shape);
+    cb.behaviorId = static_cast<float>(behavior);
+    cb.waveMode = static_cast<float>(waveMode);
+    cb.tileSizePx = tileSizePx;
+    cb.gridOrigin[0] = originX;
+    cb.gridOrigin[1] = originY;
+    cb.coreGrid[0] = static_cast<float>(coreCols);
+    cb.coreGrid[1] = static_cast<float>(coreRows);
+    cb.glowColor[0] = static_cast<float>((item.glowColor >> 16) & 0xFFu) / 255.0f;
+    cb.glowColor[1] = static_cast<float>((item.glowColor >> 8) & 0xFFu) / 255.0f;
+    cb.glowColor[2] = static_cast<float>(item.glowColor & 0xFFu) / 255.0f;
+    cb.glowingEdges = glowingEdges;
+    cb.glowSizePx = glowSizePx;
+    cb.glowCoolTime = glowCoolTime;
 
-    ctx->UpdateSubresource(shatterCb_.get(), 0, nullptr, &cb, 0, 0);
+    ctx->UpdateSubresource(tileCb_.get(), 0, nullptr, &cb, 0, 0);
 
     UINT stride = sizeof(GridVertex), offset = 0;
     ID3D11Buffer* vb = quadVb_.get();
-    ID3D11Buffer* cbuf = shatterCb_.get();
+    ID3D11Buffer* cbuf = tileCb_.get();
     ID3D11SamplerState* smp = sampler_.get();
     ID3D11ShaderResourceView* srv = item.primarySrv;
 
-    ctx->IASetInputLayout(shatterLayout_.get());
+    ctx->IASetInputLayout(tileLayout_.get());
     ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
     ctx->IASetIndexBuffer(quadIb_.get(), DXGI_FORMAT_R32_UINT, 0);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    ctx->VSSetShader(shatterVs_.get(), nullptr, 0);
+    ctx->VSSetShader(tileVs_.get(), nullptr, 0);
     ctx->VSSetConstantBuffers(0, 1, &cbuf);
 
-    ctx->PSSetShader(shatterPs_.get(), nullptr, 0);
+    ctx->PSSetShader(tilePs_.get(), nullptr, 0);
     ctx->PSSetConstantBuffers(0, 1, &cbuf);
     ctx->PSSetShaderResources(0, 1, &srv);
     ctx->PSSetSamplers(0, 1, &smp);
 
-    // Single-quad shards tumble in full 3D so both sides stay visible with hardware depth occlusion
     ctx->RSSetState(rsNoCull_.get());
     ctx->OMSetDepthStencilState(dsEnabled_.get(), 0);
     float bf[4] = { 0, 0, 0, 0 };
     ctx->OMSetBlendState(premulBlend_.get(), bf, 0xFFFFFFFF);
 
-    ctx->DrawIndexedInstanced(quadIndexCount_, static_cast<UINT>(cols * rows), 0, 0, 0);
+    ctx->DrawIndexedInstanced(quadIndexCount_, instanceCount, 0, 0, 0);
+
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    ctx->PSSetShaderResources(0, 1, &nullSrv);
+}
+
+void EffectRenderer::DrawBlinds(const MonitorOverlay& ov, const RenderItem& item) {
+    if (!blindsVs_ || !blindsPs_) return;
+    auto* ctx = d3d_.Context();
+
+    float ox = static_cast<float>(ov.bounds.left);
+    float oy = static_cast<float>(ov.bounds.top);
+    float w = std::max(1.0f, item.startRect.Width());
+    float h = std::max(1.0f, item.startRect.Height());
+
+    int orient = std::clamp(static_cast<int>(std::round(item.param0)), 0, 2);
+    int travel = std::clamp(static_cast<int>(std::round(item.param1)), 0, 2);
+    float stripThick = std::clamp(item.param2 > 8.0f ? item.param2 : 48.0f, 16.0f, 160.0f);
+    float slamShake = item.param3;
+    float glowingEdges = item.param4;
+    float travelDistPx = std::clamp(item.param5 > 20.0f ? item.param5 : 520.0f, 80.0f, 1400.0f);
+    float stagger = std::clamp(item.param6, 0.0f, 2.00f);
+    float glowSizePx = std::clamp(item.param7 > 1.0f ? item.param7 : 10.0f, 2.0f, 36.0f);
+    float glowCoolTime = std::clamp(item.param8 > 0.02f ? item.param8 : 0.24f, 0.08f, 0.55f);
+
+    float spanCut = h;
+    if (orient == 1) spanCut = w;
+    else if (orient == 2) spanCut = (w + h) * 0.70710678f;
+
+    int strips = std::clamp(static_cast<int>(std::round(spanCut / stripThick)), 2, 64);
+    int halves = (travel == 1) ? 2 : 1;
+
+    BlindsCB cb{};
+    cb.windowRect[0] = item.startRect.left - ox;
+    cb.windowRect[1] = item.startRect.top - oy;
+    cb.windowRect[2] = item.startRect.right - ox;
+    cb.windowRect[3] = item.startRect.bottom - oy;
+    cb.anchorRect[0] = item.anchorRect.left - ox;
+    cb.anchorRect[1] = item.anchorRect.top - oy;
+    cb.anchorRect[2] = item.anchorRect.right - ox;
+    cb.anchorRect[3] = item.anchorRect.bottom - oy;
+    cb.screenSize[0] = static_cast<float>(ov.width);
+    cb.screenSize[1] = static_cast<float>(ov.height);
+    cb.progress = item.progress;
+    cb.time = item.elapsedSec;
+    cb.direction = item.direction;
+    cb.orientation = static_cast<float>(orient);
+    cb.travelMode = static_cast<float>(travel);
+    cb.stripCount = static_cast<float>(strips);
+    cb.slamShake = slamShake;
+    cb.glowingEdges = glowingEdges;
+    cb.travelDistPx = travelDistPx;
+    cb.stagger = stagger;
+    cb.glowColor[0] = static_cast<float>((item.glowColor >> 16) & 0xFFu) / 255.0f;
+    cb.glowColor[1] = static_cast<float>((item.glowColor >> 8) & 0xFFu) / 255.0f;
+    cb.glowColor[2] = static_cast<float>(item.glowColor & 0xFFu) / 255.0f;
+    cb.glowSizePx = glowSizePx;
+    cb.glowCoolTime = glowCoolTime;
+
+    ctx->UpdateSubresource(blindsCb_.get(), 0, nullptr, &cb, 0, 0);
+
+    UINT stride = sizeof(GridVertex), offset = 0;
+    ID3D11Buffer* vb = quadVb_.get();
+    ID3D11Buffer* cbuf = blindsCb_.get();
+    ID3D11SamplerState* smp = sampler_.get();
+    ID3D11ShaderResourceView* srv = item.primarySrv;
+
+    ctx->IASetInputLayout(blindsLayout_.get());
+    ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+    ctx->IASetIndexBuffer(quadIb_.get(), DXGI_FORMAT_R32_UINT, 0);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    ctx->VSSetShader(blindsVs_.get(), nullptr, 0);
+    ctx->VSSetConstantBuffers(0, 1, &cbuf);
+
+    ctx->PSSetShader(blindsPs_.get(), nullptr, 0);
+    ctx->PSSetConstantBuffers(0, 1, &cbuf);
+    ctx->PSSetShaderResources(0, 1, &srv);
+    ctx->PSSetSamplers(0, 1, &smp);
+
+    ctx->RSSetState(rsNoCull_.get());
+    ctx->OMSetDepthStencilState(dsDisabled_.get(), 0);
+    float bf[4] = { 0, 0, 0, 0 };
+    ctx->OMSetBlendState(premulBlend_.get(), bf, 0xFFFFFFFF);
+
+    ctx->DrawIndexedInstanced(quadIndexCount_, static_cast<UINT>(strips * halves), 0, 0, 0);
 
     ID3D11ShaderResourceView* nullSrv = nullptr;
     ctx->PSSetShaderResources(0, 1, &nullSrv);
@@ -444,8 +646,10 @@ void EffectRenderer::DrawPortalWormhole(const MonitorOverlay& ov, const RenderIt
     cb.progress = item.progress;
     cb.time = item.elapsedSec;
     cb.direction = item.direction;
-    cb.twist = std::clamp(item.param0 > 0.05f ? item.param0 : 1.0f, 0.25f, 2.5f);
+    cb.twist = std::clamp(item.param0 > 0.05f ? item.param0 : 1.5f, 0.15f, 6.0f);
     cb.ringGlow = std::clamp(item.param1, 0.0f, 2.5f);
+    cb.startSpin = std::clamp(item.param2, 0.0f, 2.5f);
+    cb.endSpin = std::clamp(item.param3, 0.0f, 4.0f);
 
     ctx->UpdateSubresource(portalCb_.get(), 0, nullptr, &cb, 0, 0);
 

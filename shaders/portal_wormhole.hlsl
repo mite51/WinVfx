@@ -6,9 +6,11 @@ cbuffer PortalParams : register(b0)
     float  Progress;     // 0.0 = flat intact window, 1.0 = collapsed into wormhole singularity
     float  Time;         // elapsed seconds
     float  Direction;    // +1.0 = Out (suck into portal), -1.0 = In (emerge from portal)
-    float  Twist;        // Vortex twist strength multiplier (default 1.0)
-    float  RingGlow;     // Event-horizon ring glow multiplier (default 1.0)
-    float  Pad0;
+    float  Twist;        // Vortex strength multiplier (0.20..6.00)
+    float  RingGlow;     // Event-horizon ring glow multiplier (0.00..2.00)
+    float  StartSpin;    // Rotation speed at full size (0.00..2.50)
+    float  EndSpin;      // Rotation speed when small near singularity (0.00..4.00)
+    float3 Pad0;
 };
 
 struct VSIn
@@ -58,10 +60,15 @@ VSOut VSMain(VSIn input)
     float localPull = Smooth01(saturate(p * innerBoost));
     float shrink = 1.0 - localPull * 0.96;
 
-    // Logarithmic gravitational spiral swirl (strictly 0 at Progress == 0!)
+    // Progressive gravitational spiral with separate Start (full-size) and End (small) rotation speeds:
+    // Integrating omega(t) = lerp(StartSpin, EndSpin, t^1.6) from 0..p yields near-zero spin when
+    // StartSpin is low & window is large, accelerating sharply into the vortex as it shrinks!
     float swirlDir = (Direction >= 0.0) ? 1.0 : -1.0;
-    float swirlEnvelope = sin(p * 3.14159265 * 0.82) * p;
-    float angle = swirlDir * swirlEnvelope * (4.6 + 2.8 * (1.0 - saturate(r * 0.75))) * max(0.2, Twist);
+    float sSpin = max(0.0, StartSpin);
+    float eSpin = max(0.0, EndSpin);
+    float integratedSpin = sSpin * p + (eSpin - sSpin) * (pow(p, 2.6) / 2.6);
+    float radialTwist = 3.6 + 2.8 * (1.0 - saturate(r * 0.72));
+    float angle = swirlDir * integratedSpin * radialTwist * max(0.15, Twist);
 
     float ca = cos(angle);
     float sa = sin(angle);

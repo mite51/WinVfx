@@ -47,17 +47,11 @@ enum class TransitionType {
 
 enum class EffectKind {
     Genie,          // macOS-style curved plastic sheet warp
-    GlassShatter,   // 3D Voronoi crystalline glass shard fracture
+    TileEffect,     // Multi-shape tile transitions (Grid, Hex, Circle, Diamond, Escher)
+    Blinds,         // Sliced strip blinds with middle-cut, slam shake & cooling glow
     PortalWormhole, // Gravitational event-horizon vortex swirl
     FireBurn,       // Procedural FBM ember & flame dissolve
     ElasticMorph    // Dual-texture 9-slice spring morph (Maximize/Unmaximize)
-};
-
-enum class EffectPreset {
-    MacGenie,       // Classic macOS Genie for Open/Close/Min/Restore
-    GlassShatter,   // 3D Voronoi Glass Shatter
-    PortalWormhole, // Gravitational Portal / Wormhole
-    FireBurn        // Procedural Fire / Ember Burn
 };
 
 struct GenieSettings {
@@ -65,13 +59,74 @@ struct GenieSettings {
     float sheen = 0.12f;        // 0.00..0.35
 };
 
-struct GlassShatterSettings {
-    float shardCount = 135.0f;  // 40..260 target Voronoi shards
-    float spread = 1.0f;        // 0.40..2.00 explosion/gravity multiplier
+enum class TileShape : int {
+    SquareGrid = 0,
+    Hexagons   = 1,
+    Circles    = 2,
+    Diamonds   = 3,
+    Tetris     = 4
+};
+
+enum class TileBehavior : int {
+    ThanosSnap    = 0,
+    EGaddTeleport = 1,
+    TetrisDrop    = 2,
+    TurbulentWind = 3,
+    Flip3D        = 4,
+    ShrinkGrow    = 5,
+    Random        = 6
+};
+
+enum class TileWaveMode : int {
+    DirectionalWave = 0,
+    AllAtOnce       = 1,
+    CenterOut       = 2,
+    RandomStagger   = 3
+};
+
+struct TileEffectSettings {
+    TileShape shape = TileShape::SquareGrid;
+    TileBehavior behavior = TileBehavior::ThanosSnap;
+    TileWaveMode waveMode = TileWaveMode::DirectionalWave;
+    float tileSizePx = 56.0f;       // 4..140 px
+    float intensity = 1.0f;         // 0.40..2.00 motion strength
+    bool glowingEdges = false;      // Optional glowing tile outlines
+    uint32_t glowColor = 0x38D6FFu; // RGB 0xRRGGBB (default luminous cyan)
+    float glowSizePx = 6.0f;        // 2..28 px
+    float glowCoolTime = 0.22f;     // 0.00..0.55 fraction of transition spent cooling
+};
+
+enum class BlindsOrientation : int {
+    Horizontal = 0,
+    Vertical   = 1,
+    Diagonal   = 2,
+    Random     = 3
+};
+
+enum class BlindsTravelMode : int {
+    Alternating = 0,
+    MiddleCut   = 1,
+    Cascade     = 2,
+    Random      = 3
+};
+
+struct BlindsSettings {
+    BlindsOrientation orientation = BlindsOrientation::Horizontal;
+    BlindsTravelMode travelMode = BlindsTravelMode::Alternating;
+    float stripThicknessPx = 48.0f; // 16..160 px
+    float travelDistancePx = 520.0f;// 80..1400 px fade-out travel distance
+    float stagger = 0.35f;          // 0.00..2.00 (0%..200%) per-strip timing stagger
+    bool slamShake = true;          // Impact shake when blinds slam into place
+    bool glowingEdges = true;       // Hot glowing cut seams that cool on settle
+    uint32_t glowColor = 0xFF7414u; // RGB 0xRRGGBB (default molten orange)
+    float glowSizePx = 10.0f;       // 2..36 px
+    float glowCoolTime = 0.24f;     // 0.08..0.55 fraction of transition spent cooling
 };
 
 struct PortalSettings {
-    float twist = 1.0f;         // 0.40..2.20 swirl rotation strength
+    float twist = 1.5f;         // 0.20..6.00 vortex strength
+    float startSpin = 0.15f;    // 0.00..2.50 rotation speed when full-size
+    float endSpin = 1.60f;      // 0.00..4.00 rotation speed when small
     float ringGlow = 1.0f;      // 0.00..2.00 horizon plasma glow
 };
 
@@ -108,7 +163,8 @@ struct AppConfig {
 
     // Multiple primary effects can be enabled simultaneously (randomly picked per transition)
     bool enableGenie = true;
-    bool enableGlassShatter = false;
+    bool enableTileEffect = false;
+    bool enableBlinds = false;
     bool enablePortalWormhole = false;
     bool enableFireBurn = false;
 
@@ -116,16 +172,18 @@ struct AppConfig {
     float durationSec = 0.40f;        // Balanced default (400ms), supports 0.10s .. 4.00s
 
     GenieSettings genie{};
-    GlassShatterSettings shatter{};
+    TileEffectSettings tile{};
+    BlindsSettings blinds{};
     PortalSettings portal{};
     FireBurnSettings fire{};
     ElasticMorphSettings morph{};
 
     std::vector<EffectKind> EnabledPrimaryEffects() const {
         std::vector<EffectKind> list;
-        list.reserve(4);
+        list.reserve(5);
         if (enableGenie) list.push_back(EffectKind::Genie);
-        if (enableGlassShatter) list.push_back(EffectKind::GlassShatter);
+        if (enableTileEffect) list.push_back(EffectKind::TileEffect);
+        if (enableBlinds) list.push_back(EffectKind::Blinds);
         if (enablePortalWormhole) list.push_back(EffectKind::PortalWormhole);
         if (enableFireBurn) list.push_back(EffectKind::FireBurn);
         return list;
@@ -138,7 +196,7 @@ struct AppConfig {
         if (genieForMinRestore && (type == TransitionType::Minimize || type == TransitionType::Restore)) {
             return true;
         }
-        return enableGenie || enableGlassShatter || enablePortalWormhole || enableFireBurn;
+        return enableGenie || enableTileEffect || enableBlinds || enablePortalWormhole || enableFireBurn;
     }
 
     EffectKind EffectFor(TransitionType type, uint32_t* deterministicSeed = nullptr) const {

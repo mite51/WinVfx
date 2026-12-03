@@ -32,6 +32,7 @@ struct ActiveTransition {
     float elapsedSec = 0.0f;
     float durationSec = 0.36f;
     float direction = 1.0f;     // +1 Out, -1 In
+    uint32_t transitionSeed = 0; // Per-transition seed so Random sub-options stay locked across all frames
 
     bool masksRealWindow = false;
     bool isPreMaximizeHold = false;
@@ -130,6 +131,7 @@ private:
     std::chrono::steady_clock::time_point lastFrameTime_{};
     bool hasPrevFrameTime_ = false;
     bool hookDllActive_ = false;
+    uint32_t nextSeed_ = 0xA341316Cu;
 };
 
 } // namespace winvfx

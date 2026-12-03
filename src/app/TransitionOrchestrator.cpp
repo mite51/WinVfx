@@ -372,6 +372,7 @@ void TransitionOrchestrator::ProcessPendingOpens() {
         tr.currentProgress = 1.0f;
         tr.durationSec = config_.durationSec;
         tr.direction = -1.0f;
+        tr.transitionSeed = nextSeed_ = (nextSeed_ ^ static_cast<uint32_t>(GetTickCount64())) * 1664525u + 1013904223u;
         tr.masksRealWindow = true;
 
         if (!it->hookCloaked) {
@@ -443,6 +444,7 @@ void TransitionOrchestrator::OnWindowClose(HWND hwnd, const RECT& lastRect,
     tr.currentProgress = tr.startProgress;
     tr.durationSec = config_.durationSec * (1.0f - tr.startProgress * 0.5f);
     tr.direction = 1.0f;
+    tr.transitionSeed = nextSeed_ = (nextSeed_ ^ static_cast<uint32_t>(GetTickCount64())) * 1664525u + 1013904223u;
     tr.masksRealWindow = false; // Real window is already closing
 
     std::printf("[t=%.1fms] [PLAY%s] Close hwnd=0x%p (%ls) tex=%ux%u\n",
@@ -499,6 +501,7 @@ void TransitionOrchestrator::OnWindowMinimize(HWND hwnd, const RECT& lastRect,
     tr.currentProgress = tr.startProgress;
     tr.durationSec = config_.durationSec * std::max(0.25f, 1.0f - tr.startProgress);
     tr.direction = 1.0f;
+    tr.transitionSeed = nextSeed_ = (nextSeed_ ^ static_cast<uint32_t>(GetTickCount64())) * 1664525u + 1013904223u;
     tr.masksRealWindow = false;
 
     std::printf("[t=%.1fms] [PLAY%s] Minimize hwnd=0x%p (%ls) tex=%ux%u\n",
@@ -591,6 +594,7 @@ void TransitionOrchestrator::OnWindowRestore(HWND hwnd, const RECT& targetRect,
     tr.currentProgress = tr.startProgress;
     tr.durationSec = config_.durationSec * std::max(0.25f, tr.startProgress);
     tr.direction = -1.0f;
+    tr.transitionSeed = nextSeed_ = (nextSeed_ ^ static_cast<uint32_t>(GetTickCount64())) * 1664525u + 1013904223u;
     tr.masksRealWindow = true;
 
     std::printf("[t=%.1fms] [PLAY%s] Restore hwnd=0x%p (%ls) tex=%ux%u freshCap=0 rect=(%ld,%ld,%ld,%ld)\n",
@@ -654,6 +658,7 @@ void TransitionOrchestrator::ProcessPendingRestores() {
         tr.currentProgress = tr.startProgress;
         tr.durationSec = config_.durationSec * std::max(0.25f, tr.startProgress);
         tr.direction = -1.0f;
+        tr.transitionSeed = nextSeed_ = (nextSeed_ ^ static_cast<uint32_t>(GetTickCount64())) * 1664525u + 1013904223u;
         tr.masksRealWindow = true;
 
         std::printf("[t=%.1fms] [PLAY-CLOAKED] Restore hwnd=0x%p (%ls) tex=%ux%u freshCap=1 wait=%lldms opaque=%.0f%% rect=(%ld,%ld,%ld,%ld)\n",
@@ -943,13 +948,48 @@ void TransitionOrchestrator::RenderFrame(bool useVsync) {
                     item.param0 = config_.genie.pinchPhase;
                     item.param1 = config_.genie.sheen;
                     break;
-                case EffectKind::GlassShatter:
-                    item.param0 = config_.shatter.shardCount;
-                    item.param1 = config_.shatter.spread;
+                case EffectKind::TileEffect: {
+                    int behaviorIdx = static_cast<int>(config_.tile.behavior);
+                    if (config_.tile.behavior == TileBehavior::Random) {
+                        behaviorIdx = static_cast<int>(tr.transitionSeed % 6u);
+                    }
+                    item.param0 = static_cast<float>(static_cast<int>(config_.tile.shape));
+                    item.param1 = static_cast<float>(behaviorIdx);
+                    item.param2 = static_cast<float>(static_cast<int>(config_.tile.waveMode));
+                    item.param3 = config_.tile.tileSizePx;
+                    item.param4 = config_.tile.intensity;
+                    item.param5 = config_.tile.glowingEdges ? 1.0f : 0.0f;
+                    item.param6 = config_.tile.glowSizePx;
+                    item.param7 = config_.tile.glowCoolTime;
+                    item.glowColor = config_.tile.glowColor;
                     break;
+                }
+                case EffectKind::Blinds: {
+                    int orientIdx = static_cast<int>(config_.blinds.orientation);
+                    if (config_.blinds.orientation == BlindsOrientation::Random) {
+                        orientIdx = static_cast<int>(tr.transitionSeed % 3u);
+                    }
+                    int travelIdx = static_cast<int>(config_.blinds.travelMode);
+                    if (config_.blinds.travelMode == BlindsTravelMode::Random) {
+                        travelIdx = static_cast<int>((tr.transitionSeed >> 8) % 3u);
+                    }
+                    item.param0 = static_cast<float>(orientIdx);
+                    item.param1 = static_cast<float>(travelIdx);
+                    item.param2 = config_.blinds.stripThicknessPx;
+                    item.param3 = config_.blinds.slamShake ? 1.0f : 0.0f;
+                    item.param4 = config_.blinds.glowingEdges ? 1.0f : 0.0f;
+                    item.param5 = config_.blinds.travelDistancePx;
+                    item.param6 = config_.blinds.stagger;
+                    item.param7 = config_.blinds.glowSizePx;
+                    item.param8 = config_.blinds.glowCoolTime;
+                    item.glowColor = config_.blinds.glowColor;
+                    break;
+                }
                 case EffectKind::PortalWormhole:
                     item.param0 = config_.portal.twist;
                     item.param1 = config_.portal.ringGlow;
+                    item.param2 = config_.portal.startSpin;
+                    item.param3 = config_.portal.endSpin;
                     break;
                 case EffectKind::FireBurn:
                     item.param0 = config_.fire.burnFromTop ? 1.0f : 0.0f;

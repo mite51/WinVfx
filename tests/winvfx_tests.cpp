@@ -83,7 +83,8 @@ int main() {
     // 5. Multi-effect checkbox routing & random selection
     AppConfig cfg{};
     cfg.enableGenie = true;
-    cfg.enableGlassShatter = false;
+    cfg.enableTileEffect = false;
+    cfg.enableBlinds = false;
     cfg.enablePortalWormhole = false;
     cfg.enableFireBurn = false;
     cfg.genieForMinRestore = false;
@@ -94,35 +95,38 @@ int main() {
     Expect(cfg.EffectFor(TransitionType::Maximize) == EffectKind::ElasticMorph, "Maximize always -> ElasticMorph");
 
     cfg.enableGenie = false;
-    cfg.enableGlassShatter = true;
-    Expect(cfg.EffectFor(TransitionType::Open) == EffectKind::GlassShatter, "Single GlassShatter checked: Open -> GlassShatter");
-    Expect(cfg.EffectFor(TransitionType::Minimize) == EffectKind::GlassShatter, "Single GlassShatter checked: Minimize -> GlassShatter");
+    cfg.enableTileEffect = true;
+    Expect(cfg.EffectFor(TransitionType::Open) == EffectKind::TileEffect, "Single TileEffect checked: Open -> TileEffect");
+    Expect(cfg.EffectFor(TransitionType::Minimize) == EffectKind::TileEffect, "Single TileEffect checked: Minimize -> TileEffect");
     cfg.genieForMinRestore = true;
-    Expect(cfg.EffectFor(TransitionType::Close) == EffectKind::GlassShatter, "Hybrid toggle: Close stays GlassShatter");
+    Expect(cfg.EffectFor(TransitionType::Close) == EffectKind::TileEffect, "Hybrid toggle: Close stays TileEffect");
     Expect(cfg.EffectFor(TransitionType::Minimize) == EffectKind::Genie, "Hybrid toggle: Minimize uses Genie");
 
     // Multiple active effects -> random selection strictly from checked pool
     cfg.genieForMinRestore = false;
-    cfg.enableGlassShatter = true;
+    cfg.enableTileEffect = true;
+    cfg.enableBlinds = true;
     cfg.enableFireBurn = true;
     cfg.enablePortalWormhole = false;
     cfg.enableGenie = false;
     {
         uint32_t seed = 0x12345678u;
-        int shatterHits = 0, fireHits = 0, invalidHits = 0;
-        for (int i = 0; i < 64; ++i) {
+        int tileHits = 0, blindsHits = 0, fireHits = 0, invalidHits = 0;
+        for (int i = 0; i < 96; ++i) {
             EffectKind k = cfg.EffectFor(TransitionType::Close, &seed);
-            if (k == EffectKind::GlassShatter) shatterHits++;
+            if (k == EffectKind::TileEffect) tileHits++;
+            else if (k == EffectKind::Blinds) blindsHits++;
             else if (k == EffectKind::FireBurn) fireHits++;
             else invalidHits++;
         }
-        Expect(shatterHits > 0 && fireHits > 0 && invalidHits == 0,
-               "Multiple effects checked: random selection hits all enabled effects and zero disabled ones");
+        Expect(tileHits > 0 && blindsHits > 0 && fireHits > 0 && invalidHits == 0,
+               "Multiple effects checked (TileEffect, Blinds, FireBurn): random selection hits all enabled and zero disabled");
     }
     Expect(cfg.fire.burnFromTop, "FireBurn defaults to top-down burn on Close/Minimize");
 
     // Zero primary effects checked -> HasEffectFor returns false for Open/Close
-    cfg.enableGlassShatter = false;
+    cfg.enableTileEffect = false;
+    cfg.enableBlinds = false;
     cfg.enableFireBurn = false;
     Expect(!cfg.HasEffectFor(TransitionType::Open) && !cfg.HasEffectFor(TransitionType::Close),
            "Zero primary effects checked: HasEffectFor returns false for Open/Close");
@@ -137,17 +141,38 @@ int main() {
         saved.durationSec = 2.75f;
         saved.genieForMinRestore = true;
         saved.enableGenie = false;
-        saved.enableGlassShatter = true;
+        saved.enableTileEffect = true;
+        saved.enableBlinds = true;
         saved.enablePortalWormhole = true;
         saved.enableFireBurn = true;
+        saved.tile.shape = TileShape::Tetris;
+        saved.tile.behavior = TileBehavior::TetrisDrop;
+        saved.tile.waveMode = TileWaveMode::CenterOut;
+        saved.tile.tileSizePx = 4.0f;
+        saved.tile.intensity = 1.45f;
+        saved.tile.glowingEdges = true;
+        saved.tile.glowColor = 0x2EFF9Eu;
+        saved.tile.glowSizePx = 14.0f;
+        saved.tile.glowCoolTime = 0.36f;
+        saved.blinds.orientation = BlindsOrientation::Diagonal;
+        saved.blinds.travelMode = BlindsTravelMode::MiddleCut;
+        saved.blinds.stripThicknessPx = 64.0f;
+        saved.blinds.travelDistancePx = 920.0f;
+        saved.blinds.stagger = 1.75f;
+        saved.blinds.slamShake = false;
+        saved.blinds.glowingEdges = true;
+        saved.blinds.glowColor = 0x38D6FFu;
+        saved.blinds.glowSizePx = 22.0f;
+        saved.blinds.glowCoolTime = 0.42f;
         saved.fire.burnFromTop = false;
         saved.fire.emberMotion = EmberMotion::PullToAnchor;
         saved.fire.burnArea = 1.65f;
         saved.fire.flameWidth = 0.75f;
         saved.fire.emberDensity = 1.50f;
         saved.fire.heatShimmer = 1.40f;
-        saved.shatter.shardCount = 210.0f;
-        saved.portal.twist = 1.85f;
+        saved.portal.twist = 5.25f;
+        saved.portal.startSpin = 0.10f;
+        saved.portal.endSpin = 3.20f;
         saved.morph.overshoot = 0.032f;
 
         bool saveOk = ConfigStore::Save(saved, tmpIni);
@@ -159,27 +184,48 @@ int main() {
                      std::fabs(loaded.durationSec - 2.75f) < 1e-3f &&
                      loaded.genieForMinRestore == true &&
                      loaded.enableGenie == false &&
-                     loaded.enableGlassShatter == true &&
+                     loaded.enableTileEffect == true &&
+                     loaded.enableBlinds == true &&
                      loaded.enablePortalWormhole == true &&
                      loaded.enableFireBurn == true &&
+                     loaded.tile.shape == TileShape::Tetris &&
+                     loaded.tile.behavior == TileBehavior::TetrisDrop &&
+                     loaded.tile.waveMode == TileWaveMode::CenterOut &&
+                     std::fabs(loaded.tile.tileSizePx - 4.0f) < 1e-2f &&
+                     std::fabs(loaded.tile.intensity - 1.45f) < 1e-3f &&
+                     loaded.tile.glowingEdges == true &&
+                     loaded.tile.glowColor == 0x2EFF9Eu &&
+                     std::fabs(loaded.tile.glowSizePx - 14.0f) < 1e-2f &&
+                     std::fabs(loaded.tile.glowCoolTime - 0.36f) < 1e-3f &&
+                     loaded.blinds.orientation == BlindsOrientation::Diagonal &&
+                     loaded.blinds.travelMode == BlindsTravelMode::MiddleCut &&
+                     std::fabs(loaded.blinds.stripThicknessPx - 64.0f) < 1e-2f &&
+                     std::fabs(loaded.blinds.travelDistancePx - 920.0f) < 1e-1f &&
+                     std::fabs(loaded.blinds.stagger - 1.75f) < 1e-3f &&
+                     loaded.blinds.slamShake == false &&
+                     loaded.blinds.glowingEdges == true &&
+                     loaded.blinds.glowColor == 0x38D6FFu &&
+                     std::fabs(loaded.blinds.glowSizePx - 22.0f) < 1e-2f &&
+                     std::fabs(loaded.blinds.glowCoolTime - 0.42f) < 1e-3f &&
                      loaded.fire.burnFromTop == false &&
                      loaded.fire.emberMotion == EmberMotion::PullToAnchor &&
                      std::fabs(loaded.fire.burnArea - 1.65f) < 1e-3f &&
                      std::fabs(loaded.fire.flameWidth - 0.75f) < 1e-3f &&
                      std::fabs(loaded.fire.emberDensity - 1.50f) < 1e-3f &&
                      std::fabs(loaded.fire.heatShimmer - 1.40f) < 1e-3f &&
-                     std::fabs(loaded.shatter.shardCount - 210.0f) < 1e-2f &&
-                     std::fabs(loaded.portal.twist - 1.85f) < 1e-3f &&
+                     std::fabs(loaded.portal.twist - 5.25f) < 1e-3f &&
+                     std::fabs(loaded.portal.startSpin - 0.10f) < 1e-3f &&
+                     std::fabs(loaded.portal.endSpin - 3.20f) < 1e-3f &&
                      std::fabs(loaded.morph.overshoot - 0.032f) < 1e-4f;
-        Expect(match, "ConfigStore Save/Load round-trips all general, multi-effect, and per-effect settings");
+        Expect(match, "ConfigStore Save/Load round-trips all general, TileEffect, Blinds, and per-effect settings");
     }
 
-    // 6. Glass Shatter 3D perspective exact screen-plane lock check (z = 0 => exact 1:1 pixel match)
+    // 6. 3D perspective exact screen-plane lock check (z = 0 => exact 1:1 pixel match)
     constexpr float camZ = 1400.0f;
     float perspAtZero = camZ / (camZ + 0.0f);
     Expect(std::fabs(perspAtZero - 1.0f) < 1e-6f, "3D perspective factor at z=0 is exact 1.0");
 
-    // 7. Live D3D11 + HLSL compilation test for ALL 5 shaders (genie, glass_shatter, portal_wormhole, fire_burn, elastic_morph)
+    // 7. Live D3D11 + HLSL compilation test for ALL 6 shaders (genie, tile_effect, blinds, portal_wormhole, fire_burn, elastic_morph)
     D3DContext d3d;
     Expect(d3d.Init(), "D3D11 hardware device init");
     if (d3d.Device()) {
@@ -190,7 +236,7 @@ int main() {
         if (!reloadOk) {
             std::printf("       Shader error: %s\n", err.c_str());
         }
-        Expect(initOk && reloadOk, "All 5 HLSL shaders (genie, glass_shatter, portal_wormhole, fire_burn, elastic_morph) compile & create D3D11 pipelines");
+        Expect(initOk && reloadOk, "All 6 HLSL shaders (genie, tile_effect, blinds, portal_wormhole, fire_burn, elastic_morph) compile & create D3D11 pipelines");
     }
 
     // 8. Verify WinVfxHook64.dll exports & install/uninstall

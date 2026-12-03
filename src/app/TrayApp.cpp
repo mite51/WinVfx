@@ -146,7 +146,8 @@ void TrayApp::UpdateTooltip() {
         wcscpy_s(modeBuf, L"No effects");
     } else if (enabledEffects.size() == 1) {
         switch (enabledEffects[0]) {
-        case EffectKind::GlassShatter:   wcscpy_s(modeBuf, L"Glass Shatter"); break;
+        case EffectKind::TileEffect:     wcscpy_s(modeBuf, L"Tile Effect"); break;
+        case EffectKind::Blinds:         wcscpy_s(modeBuf, L"Blinds"); break;
         case EffectKind::PortalWormhole: wcscpy_s(modeBuf, L"Portal / Wormhole"); break;
         case EffectKind::FireBurn:       wcscpy_s(modeBuf, L"Fire / Burn"); break;
         case EffectKind::Genie:

@@ -37,6 +37,7 @@ set(WINVFX_COMMON_LIBS
     gdi32
     shell32
     comctl32
+    comdlg32
 )
 
 # Reusable Core Library

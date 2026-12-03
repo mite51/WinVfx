@@ -2,6 +2,7 @@
 
 #include <shlobj.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -42,6 +43,23 @@ int ParseInt(const std::string& val, int fallback, int minVal, int maxVal) {
     long v = std::strtol(val.c_str(), &end, 10);
     if (end == val.c_str()) return fallback;
     return std::clamp(static_cast<int>(v), minVal, maxVal);
+}
+
+uint32_t ParseHexColor(const std::string& val, uint32_t fallback) {
+    if (val.empty()) return fallback;
+    const char* s = val.c_str();
+    if (s[0] == '#') ++s;
+    else if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    char* end = nullptr;
+    unsigned long v = std::strtoul(s, &end, 16);
+    if (end == s) return fallback;
+    return static_cast<uint32_t>(v & 0xFFFFFFu);
+}
+
+std::string FormatHexColor(uint32_t rgb) {
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "%06X", rgb & 0xFFFFFFu);
+    return buf;
 }
 
 } // namespace
@@ -90,17 +108,38 @@ bool ConfigStore::Load(AppConfig& cfg, const std::filesystem::path& path) {
             else if (key == "durationSec") cfg.durationSec = ParseFloat(val, cfg.durationSec, 0.10f, 4.00f);
         } else if (section == "Effects") {
             if (key == "genie") cfg.enableGenie = ParseBool(val, cfg.enableGenie);
-            else if (key == "glassShatter") cfg.enableGlassShatter = ParseBool(val, cfg.enableGlassShatter);
+            else if (key == "tileEffect") cfg.enableTileEffect = ParseBool(val, cfg.enableTileEffect);
+            else if (key == "blinds") cfg.enableBlinds = ParseBool(val, cfg.enableBlinds);
             else if (key == "portalWormhole") cfg.enablePortalWormhole = ParseBool(val, cfg.enablePortalWormhole);
             else if (key == "fireBurn") cfg.enableFireBurn = ParseBool(val, cfg.enableFireBurn);
         } else if (section == "Genie") {
             if (key == "pinchPhase") cfg.genie.pinchPhase = ParseFloat(val, cfg.genie.pinchPhase, 0.30f, 0.85f);
             else if (key == "sheen") cfg.genie.sheen = ParseFloat(val, cfg.genie.sheen, 0.00f, 0.35f);
-        } else if (section == "GlassShatter") {
-            if (key == "shardCount") cfg.shatter.shardCount = ParseFloat(val, cfg.shatter.shardCount, 40.0f, 260.0f);
-            else if (key == "spread") cfg.shatter.spread = ParseFloat(val, cfg.shatter.spread, 0.40f, 2.00f);
+        } else if (section == "TileEffect") {
+            if (key == "shape") cfg.tile.shape = static_cast<TileShape>(ParseInt(val, static_cast<int>(cfg.tile.shape), 0, 4));
+            else if (key == "behavior") cfg.tile.behavior = static_cast<TileBehavior>(ParseInt(val, static_cast<int>(cfg.tile.behavior), 0, 6));
+            else if (key == "waveMode") cfg.tile.waveMode = static_cast<TileWaveMode>(ParseInt(val, static_cast<int>(cfg.tile.waveMode), 0, 3));
+            else if (key == "tileSizePx") cfg.tile.tileSizePx = ParseFloat(val, cfg.tile.tileSizePx, 4.0f, 140.0f);
+            else if (key == "intensity") cfg.tile.intensity = ParseFloat(val, cfg.tile.intensity, 0.40f, 2.00f);
+            else if (key == "glowingEdges") cfg.tile.glowingEdges = ParseBool(val, cfg.tile.glowingEdges);
+            else if (key == "glowColor") cfg.tile.glowColor = ParseHexColor(val, cfg.tile.glowColor);
+            else if (key == "glowSizePx") cfg.tile.glowSizePx = ParseFloat(val, cfg.tile.glowSizePx, 2.0f, 28.0f);
+            else if (key == "glowCoolTime") cfg.tile.glowCoolTime = ParseFloat(val, cfg.tile.glowCoolTime, 0.00f, 0.55f);
+        } else if (section == "Blinds") {
+            if (key == "orientation") cfg.blinds.orientation = static_cast<BlindsOrientation>(ParseInt(val, static_cast<int>(cfg.blinds.orientation), 0, 3));
+            else if (key == "travelMode") cfg.blinds.travelMode = static_cast<BlindsTravelMode>(ParseInt(val, static_cast<int>(cfg.blinds.travelMode), 0, 3));
+            else if (key == "stripThicknessPx") cfg.blinds.stripThicknessPx = ParseFloat(val, cfg.blinds.stripThicknessPx, 16.0f, 160.0f);
+            else if (key == "travelDistancePx") cfg.blinds.travelDistancePx = ParseFloat(val, cfg.blinds.travelDistancePx, 80.0f, 1400.0f);
+            else if (key == "stagger") cfg.blinds.stagger = ParseFloat(val, cfg.blinds.stagger, 0.00f, 2.00f);
+            else if (key == "slamShake") cfg.blinds.slamShake = ParseBool(val, cfg.blinds.slamShake);
+            else if (key == "glowingEdges") cfg.blinds.glowingEdges = ParseBool(val, cfg.blinds.glowingEdges);
+            else if (key == "glowColor") cfg.blinds.glowColor = ParseHexColor(val, cfg.blinds.glowColor);
+            else if (key == "glowSizePx") cfg.blinds.glowSizePx = ParseFloat(val, cfg.blinds.glowSizePx, 2.0f, 36.0f);
+            else if (key == "glowCoolTime") cfg.blinds.glowCoolTime = ParseFloat(val, cfg.blinds.glowCoolTime, 0.08f, 0.55f);
         } else if (section == "PortalWormhole") {
-            if (key == "twist") cfg.portal.twist = ParseFloat(val, cfg.portal.twist, 0.40f, 2.20f);
+            if (key == "twist") cfg.portal.twist = ParseFloat(val, cfg.portal.twist, 0.20f, 6.00f);
+            else if (key == "startSpin") cfg.portal.startSpin = ParseFloat(val, cfg.portal.startSpin, 0.00f, 2.50f);
+            else if (key == "endSpin") cfg.portal.endSpin = ParseFloat(val, cfg.portal.endSpin, 0.00f, 4.00f);
             else if (key == "ringGlow") cfg.portal.ringGlow = ParseFloat(val, cfg.portal.ringGlow, 0.00f, 2.00f);
         } else if (section == "FireBurn") {
             if (key == "burnFromTop") cfg.fire.burnFromTop = ParseBool(val, cfg.fire.burnFromTop);
@@ -143,7 +182,8 @@ bool ConfigStore::Save(const AppConfig& cfg, const std::filesystem::path& path) 
 
     out << "[Effects]\n";
     out << "genie=" << (cfg.enableGenie ? 1 : 0) << "\n";
-    out << "glassShatter=" << (cfg.enableGlassShatter ? 1 : 0) << "\n";
+    out << "tileEffect=" << (cfg.enableTileEffect ? 1 : 0) << "\n";
+    out << "blinds=" << (cfg.enableBlinds ? 1 : 0) << "\n";
     out << "portalWormhole=" << (cfg.enablePortalWormhole ? 1 : 0) << "\n";
     out << "fireBurn=" << (cfg.enableFireBurn ? 1 : 0) << "\n\n";
 
@@ -151,12 +191,33 @@ bool ConfigStore::Save(const AppConfig& cfg, const std::filesystem::path& path) 
     out << "pinchPhase=" << cfg.genie.pinchPhase << "\n";
     out << "sheen=" << cfg.genie.sheen << "\n\n";
 
-    out << "[GlassShatter]\n";
-    out << "shardCount=" << cfg.shatter.shardCount << "\n";
-    out << "spread=" << cfg.shatter.spread << "\n\n";
+    out << "[TileEffect]\n";
+    out << "shape=" << static_cast<int>(cfg.tile.shape) << "\n";
+    out << "behavior=" << static_cast<int>(cfg.tile.behavior) << "\n";
+    out << "waveMode=" << static_cast<int>(cfg.tile.waveMode) << "\n";
+    out << "tileSizePx=" << cfg.tile.tileSizePx << "\n";
+    out << "intensity=" << cfg.tile.intensity << "\n";
+    out << "glowingEdges=" << (cfg.tile.glowingEdges ? 1 : 0) << "\n";
+    out << "glowColor=" << FormatHexColor(cfg.tile.glowColor) << "\n";
+    out << "glowSizePx=" << cfg.tile.glowSizePx << "\n";
+    out << "glowCoolTime=" << cfg.tile.glowCoolTime << "\n\n";
+
+    out << "[Blinds]\n";
+    out << "orientation=" << static_cast<int>(cfg.blinds.orientation) << "\n";
+    out << "travelMode=" << static_cast<int>(cfg.blinds.travelMode) << "\n";
+    out << "stripThicknessPx=" << cfg.blinds.stripThicknessPx << "\n";
+    out << "travelDistancePx=" << cfg.blinds.travelDistancePx << "\n";
+    out << "stagger=" << cfg.blinds.stagger << "\n";
+    out << "slamShake=" << (cfg.blinds.slamShake ? 1 : 0) << "\n";
+    out << "glowingEdges=" << (cfg.blinds.glowingEdges ? 1 : 0) << "\n";
+    out << "glowColor=" << FormatHexColor(cfg.blinds.glowColor) << "\n";
+    out << "glowSizePx=" << cfg.blinds.glowSizePx << "\n";
+    out << "glowCoolTime=" << cfg.blinds.glowCoolTime << "\n\n";
 
     out << "[PortalWormhole]\n";
     out << "twist=" << cfg.portal.twist << "\n";
+    out << "startSpin=" << cfg.portal.startSpin << "\n";
+    out << "endSpin=" << cfg.portal.endSpin << "\n";
     out << "ringGlow=" << cfg.portal.ringGlow << "\n\n";
 
     out << "[FireBurn]\n";

@@ -30,6 +30,10 @@ struct RenderItem {
     float param3 = 0.0f;
     float param4 = 0.0f;
     float param5 = 0.0f;
+    float param6 = 0.0f;
+    float param7 = 0.0f;
+    float param8 = 0.0f;
+    uint32_t glowColor = 0xFF7414u;
 };
 
 class EffectRenderer {
@@ -50,7 +54,8 @@ private:
                            std::string* outError);
 
     void DrawGenie(const MonitorOverlay& overlay, const RenderItem& item);
-    void DrawGlassShatter(const MonitorOverlay& overlay, const RenderItem& item);
+    void DrawTileEffect(const MonitorOverlay& overlay, const RenderItem& item);
+    void DrawBlinds(const MonitorOverlay& overlay, const RenderItem& item);
     void DrawPortalWormhole(const MonitorOverlay& overlay, const RenderItem& item);
     void DrawFireBurn(const MonitorOverlay& overlay, const RenderItem& item);
     void DrawElasticMorph(const MonitorOverlay& overlay, const RenderItem& item);
@@ -81,11 +86,17 @@ private:
     winrt::com_ptr<ID3D11InputLayout> genieLayout_;
     winrt::com_ptr<ID3D11Buffer> genieCb_;
 
-    // Glass Shatter (3D Voronoi shards) pipeline
-    winrt::com_ptr<ID3D11VertexShader> shatterVs_;
-    winrt::com_ptr<ID3D11PixelShader> shatterPs_;
-    winrt::com_ptr<ID3D11InputLayout> shatterLayout_;
-    winrt::com_ptr<ID3D11Buffer> shatterCb_;
+    // Tile Effect (multi-shape instanced tiles) pipeline
+    winrt::com_ptr<ID3D11VertexShader> tileVs_;
+    winrt::com_ptr<ID3D11PixelShader> tilePs_;
+    winrt::com_ptr<ID3D11InputLayout> tileLayout_;
+    winrt::com_ptr<ID3D11Buffer> tileCb_;
+
+    // Blinds (sliced strips) pipeline
+    winrt::com_ptr<ID3D11VertexShader> blindsVs_;
+    winrt::com_ptr<ID3D11PixelShader> blindsPs_;
+    winrt::com_ptr<ID3D11InputLayout> blindsLayout_;
+    winrt::com_ptr<ID3D11Buffer> blindsCb_;
 
     // Portal / Wormhole pipeline
     winrt::com_ptr<ID3D11VertexShader> portalVs_;
