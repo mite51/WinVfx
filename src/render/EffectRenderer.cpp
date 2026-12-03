@@ -3,6 +3,7 @@
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 namespace winvfx {
@@ -63,6 +64,14 @@ struct alignas(16) BlindsCB {
     float glowColor[3];
     float glowSizePx;
     float glowCoolTime;
+    float pad0[3];
+};
+
+struct alignas(16) ClothCB {
+    float screenSize[2];
+    float alpha;
+    float shadeBlend;
+    float sheenAmt;
     float pad0[3];
 };
 
@@ -211,6 +220,35 @@ bool EffectRenderer::BuildSharedStatesAndGeometry() {
     sd.pSysMem = qIdx;
     if (FAILED(dev->CreateBuffer(&bd, &sd, quadIb_.put()))) return false;
 
+    // Dynamic 3D Verlet Cloth mesh (28x20 quads -> 609 vertices, 3360 indices)
+    {
+        D3D11_BUFFER_DESC cvb{};
+        cvb.ByteWidth = ClothSimulator::kVertCount * sizeof(ClothVertex);
+        cvb.Usage = D3D11_USAGE_DYNAMIC;
+        cvb.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        cvb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(dev->CreateBuffer(&cvb, nullptr, clothVb_.put()))) return false;
+
+        std::vector<uint32_t> cIdx;
+        cIdx.reserve(ClothSimulator::kIndexCount);
+        for (uint32_t y = 0; y < ClothSimulator::kRows; ++y) {
+            for (uint32_t x = 0; x < ClothSimulator::kCols; ++x) {
+                uint32_t i0 = y * ClothSimulator::kVertCols + x;
+                uint32_t i1 = i0 + 1;
+                uint32_t i2 = i0 + ClothSimulator::kVertCols;
+                uint32_t i3 = i2 + 1;
+                cIdx.push_back(i0); cIdx.push_back(i1); cIdx.push_back(i2);
+                cIdx.push_back(i1); cIdx.push_back(i3); cIdx.push_back(i2);
+            }
+        }
+        D3D11_BUFFER_DESC cib{};
+        cib.ByteWidth = static_cast<UINT>(cIdx.size() * sizeof(uint32_t));
+        cib.Usage = D3D11_USAGE_IMMUTABLE;
+        cib.BindFlags = D3D11_BIND_INDEX_BUFFER;
+        D3D11_SUBRESOURCE_DATA csd{ cIdx.data(), 0, 0 };
+        if (FAILED(dev->CreateBuffer(&cib, &csd, clothIb_.put()))) return false;
+    }
+
     // Constant buffers
     auto makeCb = [&](UINT bytes, winrt::com_ptr<ID3D11Buffer>& out) {
         D3D11_BUFFER_DESC cbd{};
@@ -222,6 +260,7 @@ bool EffectRenderer::BuildSharedStatesAndGeometry() {
     if (!makeCb(sizeof(GenieCB), genieCb_)) return false;
     if (!makeCb(sizeof(TileCB), tileCb_)) return false;
     if (!makeCb(sizeof(BlindsCB), blindsCb_)) return false;
+    if (!makeCb(sizeof(ClothCB), clothCb_)) return false;
     if (!makeCb(sizeof(PortalCB), portalCb_)) return false;
     if (!makeCb(sizeof(FireCB), fireCb_)) return false;
     if (!makeCb(sizeof(MorphCB), morphCb_)) return false;
@@ -312,6 +351,31 @@ bool EffectRenderer::ReloadShaders(std::string* outError) {
     reloadUvPipeline(L"portal_wormhole.hlsl", portalVs_, portalPs_, portalLayout_);
     reloadUvPipeline(L"fire_burn.hlsl", fireVs_, firePs_, fireLayout_);
     reloadUvPipeline(L"elastic_morph.hlsl", morphVs_, morphPs_, morphLayout_);
+
+    // Cloth Simulation pipeline (POSITION + NORMAL + TEXCOORD0)
+    {
+        winrt::com_ptr<ID3D11VertexShader> vs;
+        winrt::com_ptr<ID3D11PixelShader> ps;
+        winrt::com_ptr<ID3DBlob> vsBlob;
+        if (CompileShaderPair(shaderDir_ / L"cloth_sim.hlsl", vs, ps, vsBlob, outError)) {
+            D3D11_INPUT_ELEMENT_DESC desc[] = {
+                { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0 }
+            };
+            winrt::com_ptr<ID3D11InputLayout> layout;
+            if (SUCCEEDED(dev->CreateInputLayout(desc, _countof(desc),
+                                                 vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), layout.put()))) {
+                clothVs_ = std::move(vs);
+                clothPs_ = std::move(ps);
+                clothLayout_ = std::move(layout);
+            } else {
+                ok = false;
+            }
+        } else {
+            ok = false;
+        }
+    }
     return ok;
 }
 
@@ -327,6 +391,9 @@ void EffectRenderer::DrawItem(const MonitorOverlay& overlay, const RenderItem& i
         break;
     case EffectKind::Blinds:
         DrawBlinds(overlay, item);
+        break;
+    case EffectKind::ClothSim:
+        DrawClothSim(overlay, item);
         break;
     case EffectKind::PortalWormhole:
         DrawPortalWormhole(overlay, item);
@@ -620,6 +687,65 @@ void EffectRenderer::DrawBlinds(const MonitorOverlay& ov, const RenderItem& item
     ctx->OMSetBlendState(premulBlend_.get(), bf, 0xFFFFFFFF);
 
     ctx->DrawIndexedInstanced(quadIndexCount_, static_cast<UINT>(strips * halves), 0, 0, 0);
+
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    ctx->PSSetShaderResources(0, 1, &nullSrv);
+}
+
+void EffectRenderer::DrawClothSim(const MonitorOverlay& ov, const RenderItem& item) {
+    if (!clothVs_ || !clothPs_ || !clothVb_ || !item.clothSim || !item.clothSim->IsInitialized()) return;
+    auto* ctx = d3d_.Context();
+
+    float ox = static_cast<float>(ov.bounds.left);
+    float oy = static_cast<float>(ov.bounds.top);
+
+    float alpha = 1.0f;
+    float shadeBlend = 0.0f;
+    item.clothSim->ExportVertices(ox, oy, item.progress, clothScratchVerts_, alpha, shadeBlend);
+    if (clothScratchVerts_.size() != ClothSimulator::kVertCount) return;
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (SUCCEEDED(ctx->Map(clothVb_.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        std::memcpy(mapped.pData, clothScratchVerts_.data(),
+                    clothScratchVerts_.size() * sizeof(ClothVertex));
+        ctx->Unmap(clothVb_.get(), 0);
+    } else {
+        return;
+    }
+
+    ClothCB cb{};
+    cb.screenSize[0] = static_cast<float>(ov.width);
+    cb.screenSize[1] = static_cast<float>(ov.height);
+    cb.alpha = alpha;
+    cb.shadeBlend = shadeBlend;
+    cb.sheenAmt = std::clamp(item.param0, 0.0f, 2.5f);
+    ctx->UpdateSubresource(clothCb_.get(), 0, nullptr, &cb, 0, 0);
+
+    UINT stride = sizeof(ClothVertex), offset = 0;
+    ID3D11Buffer* vb = clothVb_.get();
+    ID3D11Buffer* cbuf = clothCb_.get();
+    ID3D11SamplerState* smp = sampler_.get();
+    ID3D11ShaderResourceView* srv = item.primarySrv;
+
+    ctx->IASetInputLayout(clothLayout_.get());
+    ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+    ctx->IASetIndexBuffer(clothIb_.get(), DXGI_FORMAT_R32_UINT, 0);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    ctx->VSSetShader(clothVs_.get(), nullptr, 0);
+    ctx->VSSetConstantBuffers(0, 1, &cbuf);
+
+    ctx->PSSetShader(clothPs_.get(), nullptr, 0);
+    ctx->PSSetConstantBuffers(0, 1, &cbuf);
+    ctx->PSSetShaderResources(0, 1, &srv);
+    ctx->PSSetSamplers(0, 1, &smp);
+
+    ctx->RSSetState(rsNoCull_.get());
+    ctx->OMSetDepthStencilState(dsEnabled_.get(), 0);
+    float bf[4] = { 0, 0, 0, 0 };
+    ctx->OMSetBlendState(premulBlend_.get(), bf, 0xFFFFFFFF);
+
+    ctx->DrawIndexed(ClothSimulator::kIndexCount, 0, 0);
 
     ID3D11ShaderResourceView* nullSrv = nullptr;
     ctx->PSSetShaderResources(0, 1, &nullSrv);

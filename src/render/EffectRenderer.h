@@ -2,12 +2,14 @@
 
 #include "capture/D3DContext.h"
 #include "common/Types.h"
+#include "render/ClothSimulator.h"
 #include "render/OverlayManager.h"
 
 #include <d3d11_4.h>
 #include <winrt/base.h>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace winvfx {
 
@@ -34,6 +36,7 @@ struct RenderItem {
     float param7 = 0.0f;
     float param8 = 0.0f;
     uint32_t glowColor = 0xFF7414u;
+    const ClothSimulator* clothSim = nullptr;
 };
 
 class EffectRenderer {
@@ -56,6 +59,7 @@ private:
     void DrawGenie(const MonitorOverlay& overlay, const RenderItem& item);
     void DrawTileEffect(const MonitorOverlay& overlay, const RenderItem& item);
     void DrawBlinds(const MonitorOverlay& overlay, const RenderItem& item);
+    void DrawClothSim(const MonitorOverlay& overlay, const RenderItem& item);
     void DrawPortalWormhole(const MonitorOverlay& overlay, const RenderItem& item);
     void DrawFireBurn(const MonitorOverlay& overlay, const RenderItem& item);
     void DrawElasticMorph(const MonitorOverlay& overlay, const RenderItem& item);
@@ -97,6 +101,15 @@ private:
     winrt::com_ptr<ID3D11PixelShader> blindsPs_;
     winrt::com_ptr<ID3D11InputLayout> blindsLayout_;
     winrt::com_ptr<ID3D11Buffer> blindsCb_;
+
+    // Cloth Simulation (dynamic 3D Verlet mesh) pipeline
+    winrt::com_ptr<ID3D11Buffer> clothVb_;
+    winrt::com_ptr<ID3D11Buffer> clothIb_;
+    winrt::com_ptr<ID3D11VertexShader> clothVs_;
+    winrt::com_ptr<ID3D11PixelShader> clothPs_;
+    winrt::com_ptr<ID3D11InputLayout> clothLayout_;
+    winrt::com_ptr<ID3D11Buffer> clothCb_;
+    std::vector<ClothVertex> clothScratchVerts_;
 
     // Portal / Wormhole pipeline
     winrt::com_ptr<ID3D11VertexShader> portalVs_;

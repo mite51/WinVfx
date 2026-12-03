@@ -51,6 +51,16 @@ bool TransitionOrchestrator::FindAndCancelExisting(HWND hwnd, float* outCurrentP
     return false;
 }
 
+void TransitionOrchestrator::InitClothIfNeeded(ActiveTransition& tr) {
+    if (tr.effect != EffectKind::ClothSim) return;
+    int resolvedMode = static_cast<int>(config_.cloth.mode);
+    if (config_.cloth.mode == ClothMode::Random) {
+        resolvedMode = static_cast<int>(tr.transitionSeed % 4u);
+    }
+    tr.clothSim = std::make_unique<ClothSimulator>();
+    tr.clothSim->Init(tr.startRect, tr.anchorRect, tr.direction, resolvedMode, tr.transitionSeed, config_.cloth);
+}
+
 void TransitionOrchestrator::OnWindowTracked(HWND hwnd) {
     if (!config_.enabled) return;
     masker_.SuppressNativeTransitions(hwnd);
@@ -374,6 +384,7 @@ void TransitionOrchestrator::ProcessPendingOpens() {
         tr.direction = -1.0f;
         tr.transitionSeed = nextSeed_ = (nextSeed_ ^ static_cast<uint32_t>(GetTickCount64())) * 1664525u + 1013904223u;
         tr.masksRealWindow = true;
+        InitClothIfNeeded(tr);
 
         if (!it->hookCloaked) {
             if (!masker_.MaskWindow(hwnd, 0)) {
@@ -446,6 +457,7 @@ void TransitionOrchestrator::OnWindowClose(HWND hwnd, const RECT& lastRect,
     tr.direction = 1.0f;
     tr.transitionSeed = nextSeed_ = (nextSeed_ ^ static_cast<uint32_t>(GetTickCount64())) * 1664525u + 1013904223u;
     tr.masksRealWindow = false; // Real window is already closing
+    InitClothIfNeeded(tr);
 
     std::printf("[t=%.1fms] [PLAY%s] Close hwnd=0x%p (%ls) tex=%ux%u\n",
                 QpcNowMs(), syncFlush ? "-SYNC" : "", hwnd, procName.c_str(),
@@ -503,6 +515,7 @@ void TransitionOrchestrator::OnWindowMinimize(HWND hwnd, const RECT& lastRect,
     tr.direction = 1.0f;
     tr.transitionSeed = nextSeed_ = (nextSeed_ ^ static_cast<uint32_t>(GetTickCount64())) * 1664525u + 1013904223u;
     tr.masksRealWindow = false;
+    InitClothIfNeeded(tr);
 
     std::printf("[t=%.1fms] [PLAY%s] Minimize hwnd=0x%p (%ls) tex=%ux%u\n",
                 QpcNowMs(), syncFlush ? "-SYNC" : "", hwnd, procName.c_str(),
@@ -596,6 +609,7 @@ void TransitionOrchestrator::OnWindowRestore(HWND hwnd, const RECT& targetRect,
     tr.direction = -1.0f;
     tr.transitionSeed = nextSeed_ = (nextSeed_ ^ static_cast<uint32_t>(GetTickCount64())) * 1664525u + 1013904223u;
     tr.masksRealWindow = true;
+    InitClothIfNeeded(tr);
 
     std::printf("[t=%.1fms] [PLAY%s] Restore hwnd=0x%p (%ls) tex=%ux%u freshCap=0 rect=(%ld,%ld,%ld,%ld)\n",
                 QpcNowMs(), hookCloaked ? "-CLOAKED" : "", hwnd, procName.c_str(),
@@ -660,6 +674,7 @@ void TransitionOrchestrator::ProcessPendingRestores() {
         tr.direction = -1.0f;
         tr.transitionSeed = nextSeed_ = (nextSeed_ ^ static_cast<uint32_t>(GetTickCount64())) * 1664525u + 1013904223u;
         tr.masksRealWindow = true;
+        InitClothIfNeeded(tr);
 
         std::printf("[t=%.1fms] [PLAY-CLOAKED] Restore hwnd=0x%p (%ls) tex=%ux%u freshCap=1 wait=%lldms opaque=%.0f%% rect=(%ld,%ld,%ld,%ld)\n",
                     QpcNowMs(), hwnd, it->procName.c_str(),
@@ -852,6 +867,9 @@ void TransitionOrchestrator::StepAndRender() {
 
         tr.elapsedSec += dt;
         tr.currentProgress = ComputeProgress(tr.startProgress, tr.endProgress, tr.elapsedSec, tr.durationSec);
+        if (tr.clothSim && dt > 0.0f) {
+            tr.clothSim->Step(dt, tr.currentProgress, tr.durationSec, config_.cloth);
+        }
         if (tr.elapsedSec >= tr.durationSec) {
             tr.currentProgress = tr.endProgress;
             if (tr.masksRealWindow) {
@@ -985,6 +1003,10 @@ void TransitionOrchestrator::RenderFrame(bool useVsync) {
                     item.glowColor = config_.blinds.glowColor;
                     break;
                 }
+                case EffectKind::ClothSim:
+                    item.clothSim = tr.clothSim.get();
+                    item.param0 = config_.cloth.sheen;
+                    break;
                 case EffectKind::PortalWormhole:
                     item.param0 = config_.portal.twist;
                     item.param1 = config_.portal.ringGlow;

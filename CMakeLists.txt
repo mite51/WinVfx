@@ -5,6 +5,10 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Link the MSVC C++ runtime statically in Release (/MT) so portable builds run
+# on any Windows 11 x64 PC with zero Visual C++ Redistributable dependency.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 enable_testing()
 
 set(WINVFX_COMMON_DEFS
@@ -36,6 +40,7 @@ set(WINVFX_COMMON_LIBS
     user32
     gdi32
     shell32
+    advapi32
     comctl32
     comdlg32
 )
@@ -49,6 +54,7 @@ add_library(winvfx_core STATIC
     src/capture/D3DContext.cpp
     src/capture/FrameCache.cpp
     src/render/OverlayManager.cpp
+    src/render/ClothSimulator.cpp
     src/render/EffectRenderer.cpp
     src/app/TransitionOrchestrator.cpp
     src/app/ConfigStore.cpp

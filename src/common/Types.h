@@ -47,8 +47,9 @@ enum class TransitionType {
 
 enum class EffectKind {
     Genie,          // macOS-style curved plastic sheet warp
-    TileEffect,     // Multi-shape tile transitions (Grid, Hex, Circle, Diamond, Escher)
+    TileEffect,     // Multi-shape tile transitions (Grid, Hex, Circle, Diamond, Tetris)
     Blinds,         // Sliced strip blinds with middle-cut, slam shake & cooling glow
+    ClothSim,       // Real-time 3D Verlet cloth physics simulation
     PortalWormhole, // Gravitational event-horizon vortex swirl
     FireBurn,       // Procedural FBM ember & flame dissolve
     ElasticMorph    // Dual-texture 9-slice spring morph (Maximize/Unmaximize)
@@ -123,6 +124,23 @@ struct BlindsSettings {
     float glowCoolTime = 0.24f;     // 0.08..0.55 fraction of transition spent cooling
 };
 
+enum class ClothMode : int {
+    PinchToAnchor   = 0, // 4-corner pull forces with random corner release offsets
+    CurtainDrop     = 1, // Falls & pools on window-bottom floor; Open pulls top corners up
+    WindBlow        = 2, // Left side anchored: rolls up / unrolls like a 3D scroll banner
+    TableclothYank  = 3, // Single-point yank on Close; air-cushioned rug lay on Open
+    Random          = 4
+};
+
+struct ClothSimSettings {
+    ClothMode mode = ClothMode::PinchToAnchor;
+    float airDrag = 1.0f;       // 0.00..2.50 aerodynamic normal drag / air resistance
+    float windStrength = 1.0f;  // 0.00..2.50 aerodynamic wind gusts
+    float gravity = 1.0f;       // 0.00..2.50 fabric weight / gravity
+    float stiffness = 0.75f;    // 0.20..1.00 stretch resistance (silk <-> linen)
+    float sheen = 1.0f;         // 0.00..2.00 3D fold shading & silk sheen
+};
+
 struct PortalSettings {
     float twist = 1.5f;         // 0.20..6.00 vortex strength
     float startSpin = 0.15f;    // 0.00..2.50 rotation speed when full-size
@@ -165,6 +183,7 @@ struct AppConfig {
     bool enableGenie = true;
     bool enableTileEffect = false;
     bool enableBlinds = false;
+    bool enableClothSim = false;
     bool enablePortalWormhole = false;
     bool enableFireBurn = false;
 
@@ -174,16 +193,18 @@ struct AppConfig {
     GenieSettings genie{};
     TileEffectSettings tile{};
     BlindsSettings blinds{};
+    ClothSimSettings cloth{};
     PortalSettings portal{};
     FireBurnSettings fire{};
     ElasticMorphSettings morph{};
 
     std::vector<EffectKind> EnabledPrimaryEffects() const {
         std::vector<EffectKind> list;
-        list.reserve(5);
+        list.reserve(6);
         if (enableGenie) list.push_back(EffectKind::Genie);
         if (enableTileEffect) list.push_back(EffectKind::TileEffect);
         if (enableBlinds) list.push_back(EffectKind::Blinds);
+        if (enableClothSim) list.push_back(EffectKind::ClothSim);
         if (enablePortalWormhole) list.push_back(EffectKind::PortalWormhole);
         if (enableFireBurn) list.push_back(EffectKind::FireBurn);
         return list;
@@ -196,7 +217,8 @@ struct AppConfig {
         if (genieForMinRestore && (type == TransitionType::Minimize || type == TransitionType::Restore)) {
             return true;
         }
-        return enableGenie || enableTileEffect || enableBlinds || enablePortalWormhole || enableFireBurn;
+        return enableGenie || enableTileEffect || enableBlinds || enableClothSim ||
+               enablePortalWormhole || enableFireBurn;
     }
 
     EffectKind EffectFor(TransitionType type, uint32_t* deterministicSeed = nullptr) const {

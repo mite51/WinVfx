@@ -4,11 +4,13 @@
 #include "common/Types.h"
 #include "platform/TaskbarLocator.h"
 #include "platform/WindowMasker.h"
+#include "render/ClothSimulator.h"
 #include "render/EffectRenderer.h"
 #include "render/OverlayManager.h"
 
 #include <windows.h>
 #include <chrono>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -33,6 +35,7 @@ struct ActiveTransition {
     float durationSec = 0.36f;
     float direction = 1.0f;     // +1 Out, -1 In
     uint32_t transitionSeed = 0; // Per-transition seed so Random sub-options stay locked across all frames
+    std::unique_ptr<ClothSimulator> clothSim;
 
     bool masksRealWindow = false;
     bool isPreMaximizeHold = false;
@@ -112,6 +115,7 @@ private:
 
     bool ShouldSkipVfx() const;
     bool FindAndCancelExisting(HWND hwnd, float* outCurrentProgress);
+    void InitClothIfNeeded(ActiveTransition& tr);
     void ProcessPendingOpens();
     void ProcessPendingRestores();
     void RenderFrame(bool useVsync);

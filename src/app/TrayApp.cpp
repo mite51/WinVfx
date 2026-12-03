@@ -148,6 +148,7 @@ void TrayApp::UpdateTooltip() {
         switch (enabledEffects[0]) {
         case EffectKind::TileEffect:     wcscpy_s(modeBuf, L"Tile Effect"); break;
         case EffectKind::Blinds:         wcscpy_s(modeBuf, L"Blinds"); break;
+        case EffectKind::ClothSim:       wcscpy_s(modeBuf, L"Cloth Sim"); break;
         case EffectKind::PortalWormhole: wcscpy_s(modeBuf, L"Portal / Wormhole"); break;
         case EffectKind::FireBurn:       wcscpy_s(modeBuf, L"Fire / Burn"); break;
         case EffectKind::Genie:

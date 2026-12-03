@@ -71,8 +71,16 @@ enum ControlId : int {
     IDC_SLIDER_BLINDS_GLOW_SIZE,
     IDC_SLIDER_BLINDS_GLOW_COOL,
 
+    // Cloth Simulation
+    IDC_CMB_CLOTH_MODE = 2241,
+    IDC_SLIDER_CLOTH_AIR_DRAG,
+    IDC_SLIDER_CLOTH_WIND,
+    IDC_SLIDER_CLOTH_GRAVITY,
+    IDC_SLIDER_CLOTH_STIFFNESS,
+    IDC_SLIDER_CLOTH_SHEEN,
+
     // Portal / Wormhole
-    IDC_SLIDER_PORTAL_TWIST = 2245,
+    IDC_SLIDER_PORTAL_TWIST = 2250,
     IDC_SLIDER_PORTAL_START_SPIN,
     IDC_SLIDER_PORTAL_END_SPIN,
     IDC_SLIDER_PORTAL_GLOW,
@@ -287,6 +295,7 @@ void SettingsDialog::PopulateNavList() {
     SendMessageW(navList_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Mac / Genie"));
     SendMessageW(navList_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Tile Effect"));
     SendMessageW(navList_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Blinds"));
+    SendMessageW(navList_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Cloth Simulation"));
     SendMessageW(navList_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Portal / Wormhole"));
     SendMessageW(navList_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Fire / Ember Burn"));
     SendMessageW(navList_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Elastic Morph"));
@@ -711,6 +720,70 @@ void SettingsDialog::BuildRightPanel(Page page) {
         break;
     }
 
+    case Page::ClothSim: {
+        AddLabel(L"Cloth Simulation", rx, 20, rw, 28, fontTitle_);
+        AddLabel(L"Real-time 3D Verlet cloth physics with aerodynamic air resistance, wind & silk shading.",
+                 rx, 48, rw, 20, fontMuted_, 0, IDC_STATIC_MUTED_BASE + 80);
+
+        AddComboBox(
+            L"Cloth Style", rx, 82, rw, IDC_CMB_CLOTH_MODE,
+            {
+                L"Pinch && Yank (4-Corner Pull)",
+                L"Curtain Drop (Floor Pool / Top Lift)",
+                L"Flag Scroll (Left Pinned Roll / Unroll)",
+                L"Tablecloth (Point Yank / Rug Lay)",
+                L"Random Cloth Style"
+            },
+            static_cast<int>(config_.cloth.mode));
+
+        int dragPct = std::clamp(static_cast<int>(std::round(config_.cloth.airDrag * 100.0f)), 0, 250);
+        swprintf_s(valBuf, L"%.2fx", config_.cloth.airDrag);
+        AddSliderRow(
+            L"Air Resistance (Normal Drag)",
+            L"0.00x  (Vacuum)",
+            L"2.50x  (Parachute Silk)",
+            rx, 126, rw, IDC_SLIDER_CLOTH_AIR_DRAG,
+            0, 250, dragPct, 25, valBuf);
+
+        int windPct = std::clamp(static_cast<int>(std::round(config_.cloth.windStrength * 100.0f)), 0, 250);
+        swprintf_s(valBuf, L"%.2fx", config_.cloth.windStrength);
+        AddSliderRow(
+            L"Wind Strength",
+            L"0.00x  (Calm Air)",
+            L"2.50x  (Gale Gusts)",
+            rx, 210, rw, IDC_SLIDER_CLOTH_WIND,
+            0, 250, windPct, 25, valBuf);
+
+        int gravPct = std::clamp(static_cast<int>(std::round(config_.cloth.gravity * 100.0f)), 0, 250);
+        swprintf_s(valBuf, L"%.2fx", config_.cloth.gravity);
+        AddSliderRow(
+            L"Gravity (Fabric Weight)",
+            L"0.00x  (Zero-G Silk)",
+            L"2.50x  (Heavy Tapestry)",
+            rx, 294, rw, IDC_SLIDER_CLOTH_GRAVITY,
+            0, 250, gravPct, 25, valBuf);
+
+        int stiffPct = std::clamp(static_cast<int>(std::round(config_.cloth.stiffness * 100.0f)), 20, 100);
+        swprintf_s(valBuf, L"%d%%", stiffPct);
+        AddSliderRow(
+            L"Fabric Stiffness",
+            L"20%  (Stretchy Silk)",
+            L"100%  (Crisp Linen)",
+            rx, 378, rw, IDC_SLIDER_CLOTH_STIFFNESS,
+            20, 100, stiffPct, 10, valBuf);
+
+        int sheenPct = std::clamp(static_cast<int>(std::round(config_.cloth.sheen * 100.0f)), 0, 200);
+        swprintf_s(valBuf, L"%.2fx", config_.cloth.sheen);
+        AddSliderRow(
+            L"Silk Sheen && Fold Shading",
+            L"0.00x  (Flat)",
+            L"2.00x  (Luminous Satin)",
+            rx, 462, rw, IDC_SLIDER_CLOTH_SHEEN,
+            0, 200, sheenPct, 25, valBuf);
+        contentDipH = 562;
+        break;
+    }
+
     case Page::PortalWormhole: {
         AddLabel(L"Portal / Wormhole", rx, 20, rw, 28, fontTitle_);
         AddLabel(L"Gravitational event-horizon swirl with progressive start/end spin speeds.",
@@ -1031,6 +1104,15 @@ void SettingsDialog::HandleCommand(int id, int notifyCode, HWND ctrl) {
             changed = true;
         }
         break;
+    case IDC_CMB_CLOTH_MODE:
+        if (notifyCode == CBN_SELCHANGE) {
+            LRESULT sel = SendMessageW(ctrl, CB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel <= 4) {
+                config_.cloth.mode = static_cast<ClothMode>(sel);
+                changed = true;
+            }
+        }
+        break;
     case IDC_CHK_FIRE_TOP_DOWN:
         config_.fire.burnFromTop = isChecked();
         changed = true;
@@ -1151,6 +1233,36 @@ void SettingsDialog::HandleSliderChanged(HWND slider, UINT scrollCode) {
         UpdateValueLabel(id, buf);
         changed = true;
         break;
+    case IDC_SLIDER_CLOTH_AIR_DRAG:
+        config_.cloth.airDrag = static_cast<float>(pos) / 100.0f;
+        swprintf_s(buf, L"%.2fx", config_.cloth.airDrag);
+        UpdateValueLabel(id, buf);
+        changed = true;
+        break;
+    case IDC_SLIDER_CLOTH_WIND:
+        config_.cloth.windStrength = static_cast<float>(pos) / 100.0f;
+        swprintf_s(buf, L"%.2fx", config_.cloth.windStrength);
+        UpdateValueLabel(id, buf);
+        changed = true;
+        break;
+    case IDC_SLIDER_CLOTH_GRAVITY:
+        config_.cloth.gravity = static_cast<float>(pos) / 100.0f;
+        swprintf_s(buf, L"%.2fx", config_.cloth.gravity);
+        UpdateValueLabel(id, buf);
+        changed = true;
+        break;
+    case IDC_SLIDER_CLOTH_STIFFNESS:
+        config_.cloth.stiffness = static_cast<float>(pos) / 100.0f;
+        swprintf_s(buf, L"%d%%", pos);
+        UpdateValueLabel(id, buf);
+        changed = true;
+        break;
+    case IDC_SLIDER_CLOTH_SHEEN:
+        config_.cloth.sheen = static_cast<float>(pos) / 100.0f;
+        swprintf_s(buf, L"%.2fx", config_.cloth.sheen);
+        UpdateValueLabel(id, buf);
+        changed = true;
+        break;
     case IDC_SLIDER_PORTAL_TWIST:
         config_.portal.twist = static_cast<float>(pos) / 100.0f;
         swprintf_s(buf, L"%.2fx", config_.portal.twist);
@@ -1226,9 +1338,10 @@ bool SettingsDialog::IsEffectChecked(int pageIdx) const {
     case 1: return config_.enableGenie;
     case 2: return config_.enableTileEffect;
     case 3: return config_.enableBlinds;
-    case 4: return config_.enablePortalWormhole;
-    case 5: return config_.enableFireBurn;
-    case 6: return config_.animateMaximize;
+    case 4: return config_.enableClothSim;
+    case 5: return config_.enablePortalWormhole;
+    case 6: return config_.enableFireBurn;
+    case 7: return config_.animateMaximize;
     default: return false;
     }
 }
@@ -1238,9 +1351,10 @@ bool SettingsDialog::ToggleEffectChecked(int pageIdx) {
     case 1: config_.enableGenie = !config_.enableGenie; break;
     case 2: config_.enableTileEffect = !config_.enableTileEffect; break;
     case 3: config_.enableBlinds = !config_.enableBlinds; break;
-    case 4: config_.enablePortalWormhole = !config_.enablePortalWormhole; break;
-    case 5: config_.enableFireBurn = !config_.enableFireBurn; break;
-    case 6: config_.animateMaximize = !config_.animateMaximize; break;
+    case 4: config_.enableClothSim = !config_.enableClothSim; break;
+    case 5: config_.enablePortalWormhole = !config_.enablePortalWormhole; break;
+    case 6: config_.enableFireBurn = !config_.enableFireBurn; break;
+    case 7: config_.animateMaximize = !config_.animateMaximize; break;
     default: return false;
     }
     if (navList_) {
@@ -1264,13 +1378,13 @@ LRESULT CALLBACK SettingsDialog::NavListSubclassProc(HWND hwnd, UINT msg, WPARAM
         LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, MAKELPARAM(x, y));
         int idx = static_cast<int>(LOWORD(hit));
         bool outside = HIWORD(hit) != 0;
-        if (!outside && idx >= 1 && idx <= 6 && x >= self->S(10) && x <= self->S(38)) {
+        if (!outside && idx >= 1 && idx <= 7 && x >= self->S(10) && x <= self->S(38)) {
             self->ToggleEffectChecked(idx);
             return 0;
         }
     } else if (self && msg == WM_KEYDOWN && wp == VK_SPACE) {
         LRESULT sel = SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
-        if (sel >= 1 && sel <= 6) {
+        if (sel >= 1 && sel <= 7) {
             self->ToggleEffectChecked(static_cast<int>(sel));
             return 0;
         }
@@ -1287,7 +1401,7 @@ void SettingsDialog::DrawNavItem(const DRAWITEMSTRUCT* dis) {
     RECT rc = dis->rcItem;
     bool selected = (dis->itemState & ODS_SELECTED) != 0;
     int idx = static_cast<int>(dis->itemID);
-    bool hasCheckbox = (idx >= 1 && idx <= 6);
+    bool hasCheckbox = (idx >= 1 && idx <= 7);
     bool checked = hasCheckbox && IsEffectChecked(idx);
 
     FillRect(hdc, &rc, brushSidebar_);

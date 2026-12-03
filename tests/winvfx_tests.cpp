@@ -5,6 +5,7 @@
 #include "common/Types.h"
 #include "platform/TaskbarLocator.h"
 #include "platform/WindowFilter.h"
+#include "render/ClothSimulator.h"
 #include "render/EffectRenderer.h"
 
 #include <winrt/base.h>
@@ -143,8 +144,15 @@ int main() {
         saved.enableGenie = false;
         saved.enableTileEffect = true;
         saved.enableBlinds = true;
+        saved.enableClothSim = true;
         saved.enablePortalWormhole = true;
         saved.enableFireBurn = true;
+        saved.cloth.mode = ClothMode::CurtainDrop;
+        saved.cloth.airDrag = 1.80f;
+        saved.cloth.windStrength = 1.65f;
+        saved.cloth.gravity = 1.30f;
+        saved.cloth.stiffness = 0.55f;
+        saved.cloth.sheen = 1.45f;
         saved.tile.shape = TileShape::Tetris;
         saved.tile.behavior = TileBehavior::TetrisDrop;
         saved.tile.waveMode = TileWaveMode::CenterOut;
@@ -186,6 +194,13 @@ int main() {
                      loaded.enableGenie == false &&
                      loaded.enableTileEffect == true &&
                      loaded.enableBlinds == true &&
+                     loaded.enableClothSim == true &&
+                     loaded.cloth.mode == ClothMode::CurtainDrop &&
+                     std::fabs(loaded.cloth.airDrag - 1.80f) < 1e-3f &&
+                     std::fabs(loaded.cloth.windStrength - 1.65f) < 1e-3f &&
+                     std::fabs(loaded.cloth.gravity - 1.30f) < 1e-3f &&
+                     std::fabs(loaded.cloth.stiffness - 0.55f) < 1e-3f &&
+                     std::fabs(loaded.cloth.sheen - 1.45f) < 1e-3f &&
                      loaded.enablePortalWormhole == true &&
                      loaded.enableFireBurn == true &&
                      loaded.tile.shape == TileShape::Tetris &&
@@ -225,7 +240,49 @@ int main() {
     float perspAtZero = camZ / (camZ + 0.0f);
     Expect(std::fabs(perspAtZero - 1.0f) < 1e-6f, "3D perspective factor at z=0 is exact 1.0");
 
-    // 7. Live D3D11 + HLSL compilation test for ALL 6 shaders (genie, tile_effect, blinds, portal_wormhole, fire_burn, elastic_morph)
+    // 6b. 3D Verlet ClothSimulator stability, air resistance, floor clamp, & exact 1:1 flat lock across all 4 modes
+    {
+        ClothSimSettings cs{};
+        cs.airDrag = 1.25f;
+        RectF win{ 200, 150, 1000, 750 };
+        RectF anc{ 550, 1390, 610, 1440 };
+        bool allModesOk = true;
+        for (int mode = 0; mode < 4; ++mode) {
+            for (float dir : { 1.0f, -1.0f }) {
+                ClothSimulator sim;
+                sim.Init(win, anc, dir, mode, 0x12345u + static_cast<uint32_t>(mode * 77), cs);
+                std::vector<ClothVertex> verts;
+                float alpha = 0.0f, shade = 1.0f;
+                for (int f = 1; f <= 30; ++f) {
+                    float t = static_cast<float>(f) / 30.0f;
+                    float p = (dir > 0.0f) ? t : (1.0f - t);
+                    sim.Step(1.0f / 60.0f, p, 0.50f, cs);
+                }
+                sim.ExportVertices(0.0f, 0.0f, 0.0f, verts, alpha, shade);
+                if (verts.size() != ClothSimulator::kVertCount ||
+                    std::fabs(verts[0].px - 200.0f) > 1e-3f ||
+                    std::fabs(verts[0].py - 150.0f) > 1e-3f ||
+                    std::fabs(verts[0].pz) > 1e-5f ||
+                    std::fabs(shade) > 1e-5f) {
+                    allModesOk = false;
+                }
+                sim.ExportVertices(0.0f, 0.0f, 0.5f, verts, alpha, shade);
+                for (const auto& v : verts) {
+                    if (!std::isfinite(v.px) || !std::isfinite(v.py) || !std::isfinite(v.pz) ||
+                        !std::isfinite(v.nx) || !std::isfinite(v.ny) || !std::isfinite(v.nz)) {
+                        allModesOk = false;
+                    }
+                    // Curtain Drop floor check: never falls below win.bottom!
+                    if (mode == 1 && v.py > win.bottom + 0.5f) {
+                        allModesOk = false;
+                    }
+                }
+            }
+        }
+        Expect(allModesOk, "ClothSimulator all 4 modes (Out & In) pass air-drag stability, floor clamp, and exact 1:1 lock");
+    }
+
+    // 7. Live D3D11 + HLSL compilation test for ALL 7 shaders (genie, tile_effect, blinds, cloth_sim, portal_wormhole, fire_burn, elastic_morph)
     D3DContext d3d;
     Expect(d3d.Init(), "D3D11 hardware device init");
     if (d3d.Device()) {
@@ -236,7 +293,7 @@ int main() {
         if (!reloadOk) {
             std::printf("       Shader error: %s\n", err.c_str());
         }
-        Expect(initOk && reloadOk, "All 6 HLSL shaders (genie, tile_effect, blinds, portal_wormhole, fire_burn, elastic_morph) compile & create D3D11 pipelines");
+        Expect(initOk && reloadOk, "All 7 HLSL shaders (genie, tile_effect, blinds, cloth_sim, portal_wormhole, fire_burn, elastic_morph) compile & create D3D11 pipelines");
     }
 
     // 8. Verify WinVfxHook64.dll exports & install/uninstall

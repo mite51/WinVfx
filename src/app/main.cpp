@@ -11,6 +11,8 @@
 #include "render/OverlayManager.h"
 
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <winrt/base.h>
 #include <atomic>
 #include <chrono>
@@ -96,6 +98,53 @@ std::filesystem::path FindShaderDir() {
     auto p1 = GetExeDir() / "shaders";
     if (std::filesystem::exists(p1)) return p1;
     return std::filesystem::current_path() / "shaders";
+}
+
+// Automatically grants Read+Execute on WinVfxHook64.dll to ALL APPLICATION PACKAGES (S-1-15-2-1)
+// and ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2) so portable ZIP extractions work
+// seamlessly with UWP / MSIX / LPAC apps (Calculator, Notepad, Edge/Chrome) without admin rights!
+void EnsureHookDllAppContainerAcl(const std::filesystem::path& dllPath) {
+    if (!std::filesystem::exists(dllPath)) return;
+
+    std::wstring pathStr = dllPath.wstring();
+    PACL oldDacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetNamedSecurityInfoW(pathStr.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                              nullptr, nullptr, &oldDacl, nullptr, &sd) != ERROR_SUCCESS) {
+        return;
+    }
+
+    PSID sidAppPkg = nullptr;
+    PSID sidRestrictedPkg = nullptr;
+    bool ok1 = ConvertStringSidToSidW(L"S-1-15-2-1", &sidAppPkg) != FALSE;
+    bool ok2 = ConvertStringSidToSidW(L"S-1-15-2-2", &sidRestrictedPkg) != FALSE;
+
+    EXPLICIT_ACCESSW eas[2]{};
+    ULONG count = 0;
+    auto addSid = [&](PSID sid) {
+        EXPLICIT_ACCESSW& ea = eas[count++];
+        ea.grfAccessPermissions = GENERIC_READ | GENERIC_EXECUTE;
+        ea.grfAccessMode = GRANT_ACCESS;
+        ea.grfInheritance = NO_INHERITANCE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+        ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sid);
+    };
+    if (ok1 && sidAppPkg) addSid(sidAppPkg);
+    if (ok2 && sidRestrictedPkg) addSid(sidRestrictedPkg);
+
+    if (count > 0) {
+        PACL newDacl = nullptr;
+        if (SetEntriesInAclW(count, eas, oldDacl, &newDacl) == ERROR_SUCCESS && newDacl) {
+            SetNamedSecurityInfoW(pathStr.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                  nullptr, nullptr, newDacl, nullptr);
+            LocalFree(newDacl);
+        }
+    }
+
+    if (sidAppPkg) LocalFree(sidAppPkg);
+    if (sidRestrictedPkg) LocalFree(sidRestrictedPkg);
+    if (sd) LocalFree(sd);
 }
 
 } // namespace
@@ -299,6 +348,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
 
     // Load optional WinVfxHook64.dll (WH_CALLWNDPROC synchronous DWMWA_CLOAK for true 0-frame Open)
     auto hookPath = GetExeDir() / "WinVfxHook64.dll";
+    EnsureHookDllAppContainerAcl(hookPath);
     hookDll = LoadLibraryW(hookPath.c_str());
     if (hookDll) {
         fnHookInstall = reinterpret_cast<FnHookInstall>(GetProcAddress(hookDll, "WinVfxHook_Install"));

@@ -65,14 +65,22 @@ std::string FormatHexColor(uint32_t rgb) {
 } // namespace
 
 std::filesystem::path ConfigStore::DefaultPath() {
+    // Portable mode: if settings.ini or portable.txt sits next to WinVfx.exe, keep settings right in that folder!
+    wchar_t exePath[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+        auto exeDir = std::filesystem::path(exePath).parent_path();
+        auto localIni = exeDir / L"settings.ini";
+        if (std::filesystem::exists(localIni) || std::filesystem::exists(exeDir / L"portable.txt")) {
+            return localIni;
+        }
+    }
+
     PWSTR appData = nullptr;
     std::filesystem::path base;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appData)) && appData) {
         base = std::filesystem::path(appData) / L"WinVfx";
         CoTaskMemFree(appData);
     } else {
-        wchar_t exePath[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
         base = std::filesystem::path(exePath).parent_path();
     }
     return base / L"settings.ini";
@@ -110,6 +118,7 @@ bool ConfigStore::Load(AppConfig& cfg, const std::filesystem::path& path) {
             if (key == "genie") cfg.enableGenie = ParseBool(val, cfg.enableGenie);
             else if (key == "tileEffect") cfg.enableTileEffect = ParseBool(val, cfg.enableTileEffect);
             else if (key == "blinds") cfg.enableBlinds = ParseBool(val, cfg.enableBlinds);
+            else if (key == "clothSim") cfg.enableClothSim = ParseBool(val, cfg.enableClothSim);
             else if (key == "portalWormhole") cfg.enablePortalWormhole = ParseBool(val, cfg.enablePortalWormhole);
             else if (key == "fireBurn") cfg.enableFireBurn = ParseBool(val, cfg.enableFireBurn);
         } else if (section == "Genie") {
@@ -136,6 +145,13 @@ bool ConfigStore::Load(AppConfig& cfg, const std::filesystem::path& path) {
             else if (key == "glowColor") cfg.blinds.glowColor = ParseHexColor(val, cfg.blinds.glowColor);
             else if (key == "glowSizePx") cfg.blinds.glowSizePx = ParseFloat(val, cfg.blinds.glowSizePx, 2.0f, 36.0f);
             else if (key == "glowCoolTime") cfg.blinds.glowCoolTime = ParseFloat(val, cfg.blinds.glowCoolTime, 0.08f, 0.55f);
+        } else if (section == "ClothSim") {
+            if (key == "mode") cfg.cloth.mode = static_cast<ClothMode>(ParseInt(val, static_cast<int>(cfg.cloth.mode), 0, 4));
+            else if (key == "airDrag") cfg.cloth.airDrag = ParseFloat(val, cfg.cloth.airDrag, 0.00f, 2.50f);
+            else if (key == "windStrength") cfg.cloth.windStrength = ParseFloat(val, cfg.cloth.windStrength, 0.00f, 2.50f);
+            else if (key == "gravity") cfg.cloth.gravity = ParseFloat(val, cfg.cloth.gravity, 0.00f, 2.50f);
+            else if (key == "stiffness") cfg.cloth.stiffness = ParseFloat(val, cfg.cloth.stiffness, 0.20f, 1.00f);
+            else if (key == "sheen") cfg.cloth.sheen = ParseFloat(val, cfg.cloth.sheen, 0.00f, 2.00f);
         } else if (section == "PortalWormhole") {
             if (key == "twist") cfg.portal.twist = ParseFloat(val, cfg.portal.twist, 0.20f, 6.00f);
             else if (key == "startSpin") cfg.portal.startSpin = ParseFloat(val, cfg.portal.startSpin, 0.00f, 2.50f);
@@ -184,6 +200,7 @@ bool ConfigStore::Save(const AppConfig& cfg, const std::filesystem::path& path) 
     out << "genie=" << (cfg.enableGenie ? 1 : 0) << "\n";
     out << "tileEffect=" << (cfg.enableTileEffect ? 1 : 0) << "\n";
     out << "blinds=" << (cfg.enableBlinds ? 1 : 0) << "\n";
+    out << "clothSim=" << (cfg.enableClothSim ? 1 : 0) << "\n";
     out << "portalWormhole=" << (cfg.enablePortalWormhole ? 1 : 0) << "\n";
     out << "fireBurn=" << (cfg.enableFireBurn ? 1 : 0) << "\n\n";
 
@@ -213,6 +230,14 @@ bool ConfigStore::Save(const AppConfig& cfg, const std::filesystem::path& path) 
     out << "glowColor=" << FormatHexColor(cfg.blinds.glowColor) << "\n";
     out << "glowSizePx=" << cfg.blinds.glowSizePx << "\n";
     out << "glowCoolTime=" << cfg.blinds.glowCoolTime << "\n\n";
+
+    out << "[ClothSim]\n";
+    out << "mode=" << static_cast<int>(cfg.cloth.mode) << "\n";
+    out << "airDrag=" << cfg.cloth.airDrag << "\n";
+    out << "windStrength=" << cfg.cloth.windStrength << "\n";
+    out << "gravity=" << cfg.cloth.gravity << "\n";
+    out << "stiffness=" << cfg.cloth.stiffness << "\n";
+    out << "sheen=" << cfg.cloth.sheen << "\n\n";
 
     out << "[PortalWormhole]\n";
     out << "twist=" << cfg.portal.twist << "\n";

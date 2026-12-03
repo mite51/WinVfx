@@ -31,10 +31,11 @@ private:
         MacGenie = 1,
         TileEffect = 2,
         Blinds = 3,
-        PortalWormhole = 4,
-        FireBurn = 5,
-        ElasticMorph = 6,
-        Count = 7
+        ClothSim = 4,
+        PortalWormhole = 5,
+        FireBurn = 6,
+        ElasticMorph = 7,
+        Count = 8
     };
 
     struct SliderBinding {
